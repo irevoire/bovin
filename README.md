@@ -1,3 +1,5 @@
+# Bovin
+
 **B**yte-**O**rdered **V**ar**IN**ts: unsigned integers written on as few
 bytes as possible, whose bytes sort like the numbers:
 For all X and Y where X < Y, bovin(X) < bovin(Y) in lexicographic order.
