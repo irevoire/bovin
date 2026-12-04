@@ -20,6 +20,11 @@ mod sealed {
 /// They all share the same encoding. A number written as a `u16` can be
 /// read as a `u64`, and the other way around if it fits. The size you chose
 /// here only represents what you're storing in your RAM to represent the number.
+///
+/// This trait is sealed which means it can't be implemented outside of bovin. Only
+/// [`MAX_LEN`](Unsigned::MAX_LEN) is part of its public API.
+/// Its hidden items and its supertraits are implementation details that may change in
+/// any release, patches releases included.
 pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed + 'static {
     /// The most bytes a number of this type takes.
     const MAX_LEN: usize;
