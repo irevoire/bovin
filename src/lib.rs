@@ -15,11 +15,17 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// The unsigned integers bovin writes: `u8`, `u16`, `u32`, `u64` and `u128`.
+/// The unsigned integers bovin writes: `u8`, `u16`, `u32`, `u64`, `u128`
+/// and `usize`.
 ///
 /// They all share the same encoding. A number written as a `u16` can be
 /// read as a `u64`, and the other way around if it fits. The size you chose
 /// here only represents what you're storing in your RAM to represent the number.
+///
+/// The length of a `usize` depends on the platform: a number written by a
+/// 64-bit machine may not fit in the `usize` of a 32-bit one. When encoding
+/// stuff for the network or to be stored in a database it's recommanded to avoid
+/// using `usize`.
 ///
 /// This trait is sealed which means it can't be implemented outside of bovin. Only
 /// [`MAX_LEN`](Unsigned::MAX_LEN) is part of its public API.
@@ -105,7 +111,7 @@ macro_rules! impl_unsigned {
     )*};
 }
 
-impl_unsigned!(u8, u16, u32, u64, u128);
+impl_unsigned!(u8, u16, u32, u64, u128, usize);
 
 /// The number of bytes `n` takes.
 ///
@@ -491,6 +497,12 @@ mod test {
         );
         assert_eq!(u128::MAX_LEN, super::MAX_LEN);
         assert_eq!(super::MAX_LEN, 19);
+
+        assert_eq!(encoded(usize::MAX).len(), usize::MAX_LEN);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(usize::MAX_LEN, 10);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(usize::MAX_LEN, 5);
     }
 
     /// Round trip, ordering and self-delimitation of `T` on arbitrary numbers.
@@ -520,6 +532,7 @@ mod test {
         arbtest::arbtest(check::<u32>);
         arbtest::arbtest(check::<u64>);
         arbtest::arbtest(check::<u128>);
+        arbtest::arbtest(check::<usize>);
     }
 
     #[test]
@@ -566,12 +579,12 @@ mod test {
 
     fn offsets_and_lengths<T>()
     where
-        T: Unsigned + core::fmt::Debug + Into<u128> + TryFrom<u128>,
+        T: Unsigned + core::fmt::Debug + TryInto<u128> + TryFrom<u128>,
     {
         let from = |n: u128| T::try_from(n).ok().unwrap();
         assert_eq!(T::OFFSETS.len(), T::MAX_LEN + 1);
         for (len, &offset) in T::OFFSETS.iter().enumerate().skip(1) {
-            assert_eq!(offset.into(), OFFSETS[len], "{offset:?}");
+            assert_eq!(offset.try_into().ok(), Some(OFFSETS[len]), "{offset:?}");
             assert_eq!(super::encoded_len(offset), len, "{offset:?}");
             if len > 1 {
                 let before = from(OFFSETS[len] - 1);
@@ -589,6 +602,7 @@ mod test {
         offsets_and_lengths::<u32>();
         offsets_and_lengths::<u64>();
         offsets_and_lengths::<u128>();
+        offsets_and_lengths::<usize>();
     }
 
     #[test]
@@ -743,5 +757,6 @@ mod test {
         ignores_what_is_in_the_buffer::<u32>();
         ignores_what_is_in_the_buffer::<u64>();
         ignores_what_is_in_the_buffer::<u128>();
+        ignores_what_is_in_the_buffer::<usize>();
     }
 }
