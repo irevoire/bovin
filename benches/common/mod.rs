@@ -15,10 +15,13 @@ pub fn first_of_len(len: usize) -> u64 {
 /// How many numbers a batch holds.
 pub const BATCH: usize = 4096;
 
+/// - `micro`: below 50, on 1 byte for both, like flags, enums and small
+///   counts.
+/// - `tiny`: up to 247, on 1 byte for bijou and 1 or 2 bytes for bovin.
 /// - `small`: below 16 512, on 1 or 2 bytes, like most ids and counters.
 /// - `mixed`: as many numbers of each bit length, so every encoded length.
 /// - `uniform`: uniform over the whole type, so mostly the longest lengths.
-pub const DISTS: [&str; 3] = ["small", "mixed", "uniform"];
+pub const DISTS: [&str; 5] = ["micro", "tiny", "small", "mixed", "uniform"];
 
 /// The types we benchmark, and how to make one from random bits.
 pub trait Number: bovin::Unsigned + Send + Sync {
@@ -46,6 +49,8 @@ pub fn numbers<T: Number>(dist: &str) -> Vec<T> {
         .map(|_| {
             let bits: u128 = rng.random();
             let n = match dist {
+                "micro" => bits % 50,
+                "tiny" => bits % 248,
                 "small" => bits % 16_512_u128.min(1 << T::BITS.min(127)),
                 "mixed" => (bits >> (128 - T::BITS)) >> rng.random_range(0..T::BITS),
                 "uniform" => bits >> (128 - T::BITS),

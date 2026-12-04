@@ -110,6 +110,8 @@ fn decode_all<T: Number>(mut bytes: &[u8]) {
 macro_rules! stream_benches {
     ($($ty:ty => $encode:ident, $decode:ident;)*) => {$(
         #[library_benchmark]
+        #[bench::micro(args = ("micro"), setup = to_encode::<$ty>)]
+        #[bench::tiny(args = ("tiny"), setup = to_encode::<$ty>)]
         #[bench::small(args = ("small"), setup = to_encode::<$ty>)]
         #[bench::mixed(args = ("mixed"), setup = to_encode::<$ty>)]
         #[bench::uniform(args = ("uniform"), setup = to_encode::<$ty>)]
@@ -118,6 +120,8 @@ macro_rules! stream_benches {
         }
 
         #[library_benchmark]
+        #[bench::micro(args = ("micro"), setup = to_decode::<$ty>)]
+        #[bench::tiny(args = ("tiny"), setup = to_decode::<$ty>)]
         #[bench::small(args = ("small"), setup = to_decode::<$ty>)]
         #[bench::mixed(args = ("mixed"), setup = to_decode::<$ty>)]
         #[bench::uniform(args = ("uniform"), setup = to_decode::<$ty>)]

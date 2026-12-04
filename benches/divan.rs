@@ -5,6 +5,10 @@
 //!   the cost grows with the length.
 //! - `stream`: a batch of numbers written one after the other, then read back,
 //!   for each type and distribution. Closer to building and reading keys.
+//! - `bijou`: the same batches with [bijoux](https://docs.rs/bijoux), another
+//!   ordered varint. Its formats differ for each type, so the sizes do too:
+//!   they're printed before the benchmarks. It has no format for `u8` and
+//!   `u16`: they're written as a `u32`, like a user of bijou would do.
 //! - `baseline`: the same batches as fixed-width big-endian `u64`s, the
 //!   fastest ordered encoding, which doesn't compress anything.
 
@@ -14,7 +18,61 @@ use common::*;
 use divan::{Bencher, black_box, counter::ItemsCount};
 
 fn main() {
+    print_sizes();
     divan::main();
+}
+
+/// The average bytes per number of each crate, for the batches the `stream`
+/// and `bijou` benchmarks use.
+fn print_sizes() {
+    fn row<T: Bijou>(ty: &str) {
+        for dist in DISTS {
+            let numbers = numbers::<T>(dist);
+            let bovin: usize = numbers.iter().map(|&n| bovin::encoded_len(n)).sum();
+            let bijou: usize = numbers
+                .iter()
+                .map(|&n| bijoux::Encode::encoded_len(T::As::from(n)))
+                .sum();
+            let avg = |total: usize| total as f64 / numbers.len() as f64;
+            println!("{ty:<6}{dist:<9}{:>8.2}{:>8.2}", avg(bovin), avg(bijou));
+        }
+    }
+    println!(
+        "Average bytes per number\n{:<15}{:>8}{:>8}",
+        "", "bovin", "bijou"
+    );
+    row::<u8>("u8");
+    row::<u16>("u16");
+    row::<u32>("u32");
+    row::<u64>("u64");
+    row::<u128>("u128");
+    println!();
+}
+
+/// The type bijou writes each of ours as: itself, or a `u32` for the types
+/// it has no format for.
+trait Bijou: Number + TryFrom<Self::As, Error: core::fmt::Debug> {
+    type As: bijoux::Encode + bijoux::Decode<Error: core::fmt::Debug> + From<Self>;
+}
+
+impl Bijou for u8 {
+    type As = u32;
+}
+
+impl Bijou for u16 {
+    type As = u32;
+}
+
+impl Bijou for u32 {
+    type As = u32;
+}
+
+impl Bijou for u64 {
+    type As = u64;
+}
+
+impl Bijou for u128 {
+    type As = u128;
 }
 
 /// One number, for each length it takes once encoded.
@@ -76,6 +134,45 @@ mod stream {
             while !rest.is_empty() {
                 let (n, len) = bovin::decode::<T>(rest).unwrap();
                 black_box(n);
+                rest = &rest[len..];
+            }
+        });
+    }
+}
+
+/// The same batches with bijou: written with `encoded_bytes`, its encoding
+/// without allocation, in the same kind of buffer as bovin.
+mod bijou {
+    use super::*;
+
+    #[divan::bench(types = [u8, u16, u32, u64, u128], args = DISTS)]
+    fn encode<T: Bijou>(bencher: Bencher, dist: &str) {
+        let numbers = numbers::<T>(dist);
+        let mut out = vec![0; BATCH * bovin::MAX_LEN];
+        bencher.counter(ItemsCount::new(BATCH)).bench_local(|| {
+            let mut pos = 0;
+            for &n in black_box(&numbers) {
+                let bytes = bijoux::Encode::encoded_bytes(T::As::from(n));
+                let bytes = bytes.as_ref();
+                out[pos..pos + bytes.len()].copy_from_slice(bytes);
+                pos += bytes.len();
+            }
+            black_box(&out);
+            pos
+        });
+    }
+
+    #[divan::bench(types = [u8, u16, u32, u64, u128], args = DISTS)]
+    fn decode<T: Bijou>(bencher: Bencher, dist: &str) {
+        let mut bytes = Vec::new();
+        for n in numbers::<T>(dist) {
+            bijoux::Encode::encode(T::As::from(n), &mut bytes);
+        }
+        bencher.counter(ItemsCount::new(BATCH)).bench_local(|| {
+            let mut rest = black_box(&bytes[..]);
+            while !rest.is_empty() {
+                let (n, len) = <T::As as bijoux::Decode>::decode(rest).unwrap();
+                black_box(T::try_from(n).unwrap());
                 rest = &rest[len..];
             }
         });

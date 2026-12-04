@@ -3,7 +3,7 @@ name = "bovin"
 description = "Byte-Ordered VarINts: encode uint on fewer bytes while maintaining their ordering"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 repository = "https://github.com/irevoire/bovin"
 authors = ["Tamo <irevoire@hotmail.fr>"]
 license = "MIT"
@@ -19,6 +19,7 @@ alloc = []
 
 [dev-dependencies]
 arbtest = "0.3.2"
+bijoux = { version = "0.3.2", default-features = false, features = ["u32", "u64", "u128"] }
 divan = "0.1.21"
 gungraun = "=0.20.1"
 insta = "1.49.0"
