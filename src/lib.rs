@@ -47,10 +47,9 @@ pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed 
     #[doc(hidden)]
     fn checked_add(self, rhs: Self) -> Option<Self>;
 
-    /// Writes the number big-endian at the end of `out`. When `out` is
-    /// shorter than the type, the bytes it doesn't keep must be zeros.
+    /// The number, in a u128. All the types fit.
     #[doc(hidden)]
-    fn write_be(self, out: &mut [u8]);
+    fn to_u128(self) -> u128;
 
     /// `None` when `n` doesn't fit in `Self`.
     #[doc(hidden)]
@@ -83,11 +82,8 @@ macro_rules! impl_unsigned {
                 $native::checked_add(self, rhs)
             }
 
-            fn write_be(self, out: &mut [u8]) {
-                let bytes = self.to_be_bytes();
-                let kept = out.len().min(bytes.len());
-                let start = out.len() - kept;
-                out[start..].copy_from_slice(&bytes[bytes.len() - kept..]);
+            fn to_u128(self) -> u128 {
+                self as u128
             }
 
             fn from_u128(n: u128) -> Option<Self> {
@@ -193,7 +189,7 @@ pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferToo
                 available: 0,
             });
         };
-        n.write_be(core::slice::from_mut(first));
+        *first = n.to_u128() as u8;
         return Ok(1);
     }
 
@@ -206,18 +202,39 @@ pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferToo
         });
     };
     // Then we compute the actual number we need to store
-    let to_write = n - T::OFFSETS[len];
+    let payload = (n - T::OFFSETS[len]).to_u128();
 
-    // `write_be` only writes the bytes of the type, the marker is or-ed in
-    out.fill(0);
-    // The number we writes fits in the `7 * len` low bits
-    to_write.write_be(out);
-    // The first len bits are free for the marker
-    for marker in 0..len - 1 {
-        out[marker / 8] |= 0x80 >> (marker % 8);
+    if len <= 8 {
+        // The whole number fits in a u64
+        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
+        let word = payload as u64 | marker;
+        out.copy_from_slice(&word.to_be_bytes()[8 - len..]);
+    } else if len <= 16 {
+        // The whole number fits in a u128
+        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
+        let word = payload | marker;
+        out.copy_from_slice(&word.to_be_bytes()[16 - len..]);
+    } else {
+        // Only the last 16 bytes fit in a u128. The ones before are only the
+        // marker: the payload is never above u128::MAX
+        let (high, low) = out.split_at_mut(len - 16);
+        let (high_marker, low_marker) = LONG_MARKERS[len - 17];
+        high.copy_from_slice(&high_marker[..len - 16]);
+        low.copy_from_slice(&(payload | low_marker).to_be_bytes());
     }
     Ok(len)
 }
+
+/// The marker of the numbers written on 17, 18 and 19 bytes: their first
+/// `len - 16` bytes, and its end in their last 16 bytes.
+const LONG_MARKERS: [([u8; 3], u128); 3] = [
+    // 16 ones then a zero: the second byte is all ones
+    ([0xFF, 0, 0], 0xFF << 120),
+    // 17 ones then a zero: the third byte starts with a one
+    ([0xFF, 0xFF, 0], 1 << 127),
+    // 18 ones then a zero: all in the first 3 bytes
+    ([0xFF, 0xFF, 0b1100_0000], 0),
+];
 
 /// Reads the number at the start of `bytes`, and returns it with the
 /// number of bytes it took. What follows it is left untouched.
