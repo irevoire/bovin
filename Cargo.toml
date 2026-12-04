@@ -1,0 +1,17 @@
+[package]
+name = "bovin"
+description = "Byte-Ordered VarINts: encode uint on fewer bytes while maintaining their ordering"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/irevoire/bovin"
+authors = ["Tamo <irevoire@hotmail.fr>"]
+license = "MIT"
+keywords = ["varint", "ordered", "encoding", "no_std"]
+categories = ["encoding", "no-std", "database"]
+
+[dependencies]
+
+[dev-dependencies]
+arbtest = "0.3.2"
+insta = "1.49.0"
