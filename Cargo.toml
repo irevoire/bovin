@@ -20,9 +20,14 @@ alloc = []
 [dev-dependencies]
 arbtest = "0.3.2"
 divan = "0.1.21"
+gungraun = "=0.20.1"
 insta = "1.49.0"
 rand = "0.10.4"
 
 [[bench]]
-name = "bovin"
+name = "divan"
+harness = false
+
+[[bench]]
+name = "gungraun"
 harness = false

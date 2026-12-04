@@ -1,4 +1,5 @@
-//! Run with `cargo bench`.
+//! Wall-clock time, with divan. Run with `cargo bench --bench divan`, add
+//! `-- <filter>` for a subset.
 //!
 //! - `single`: one number, for each length it takes once encoded. Shows how
 //!   the cost grows with the length.
@@ -7,19 +8,13 @@
 //! - `baseline`: the same batches as fixed-width big-endian `u64`s, the
 //!   fastest ordered encoding, which doesn't compress anything.
 
-use divan::{black_box, counter::ItemsCount, Bencher};
-use rand::{rngs::StdRng, RngExt, SeedableRng};
+mod common;
+
+use common::*;
+use divan::{Bencher, black_box, counter::ItemsCount};
 
 fn main() {
     divan::main();
-}
-
-/// The lengths a `u64` takes, in bytes.
-const U64_LENS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-
-/// The first number written on `len` bytes.
-fn first_of_len(len: usize) -> u64 {
-    (1..len).map(|k| 1_u64 << (7 * k)).sum()
 }
 
 /// One number, for each length it takes once encoded.
@@ -50,50 +45,6 @@ mod single {
         let n = first_of_len(len);
         bencher.bench_local(|| bovin::encoded_len(black_box(n)));
     }
-}
-
-/// How many numbers a batch holds.
-const BATCH: usize = 4096;
-
-/// - `small`: below 16 512, on 1 or 2 bytes, like most ids and counters.
-/// - `mixed`: as many numbers of each bit length, so every encoded length.
-/// - `uniform`: uniform over the whole type, so mostly the longest lengths.
-const DISTS: [&str; 3] = ["small", "mixed", "uniform"];
-
-/// The types we benchmark, and how to make one from random bits.
-trait Number: bovin::Unsigned + Send + Sync {
-    const BITS: u32;
-    fn truncate(n: u128) -> Self;
-}
-
-macro_rules! impl_number {
-    ($($ty:ty),*) => {$(
-        impl Number for $ty {
-            const BITS: u32 = <$ty>::BITS;
-            fn truncate(n: u128) -> Self {
-                n as $ty
-            }
-        }
-    )*};
-}
-
-impl_number!(u8, u16, u32, u64, u128, usize);
-
-/// A batch of numbers of the distribution `dist`, always the same one.
-fn numbers<T: Number>(dist: &str) -> Vec<T> {
-    let mut rng = StdRng::seed_from_u64(0xB0B1);
-    (0..BATCH)
-        .map(|_| {
-            let bits: u128 = rng.random();
-            let n = match dist {
-                "small" => bits % 16_512_u128.min(1 << T::BITS.min(127)),
-                "mixed" => (bits >> (128 - T::BITS)) >> rng.random_range(0..T::BITS),
-                "uniform" => bits >> (128 - T::BITS),
-                _ => unreachable!("unknown distribution {dist}"),
-            };
-            T::truncate(n)
-        })
-        .collect()
 }
 
 /// Batches of numbers written one after the other, then read back.
