@@ -52,10 +52,9 @@ pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed 
     #[doc(hidden)]
     fn write_be(self, out: &mut [u8]);
 
-    /// Reads the payload of `encoding`, a whole number of `encoding.len()`
-    /// bytes, marker included. `None` when the payload doesn't fit in `Self`.
+    /// `None` when `n` doesn't fit in `Self`.
     #[doc(hidden)]
-    fn read_payload(encoding: &[u8]) -> Option<Self>;
+    fn from_u128(n: u128) -> Option<Self>;
 }
 
 macro_rules! impl_unsigned {
@@ -91,21 +90,8 @@ macro_rules! impl_unsigned {
                 out[start..].copy_from_slice(&bytes[bytes.len() - kept..]);
             }
 
-            fn read_payload(encoding: &[u8]) -> Option<Self> {
-                let len = encoding.len();
-                let mut be = [0; size_of::<$native>()];
-                // The first bytes that don't fit in the type must be zeros, once
-                // their marker bits are cleared
-                let extra = len.saturating_sub(be.len());
-                let (high, low) = encoding.split_at(extra);
-                if high.iter().enumerate().any(|(i, &byte)| unmarked(byte, i, len) != 0) {
-                    return None;
-                }
-                let start = be.len() - low.len();
-                for (i, (out, &byte)) in be[start..].iter_mut().zip(low).enumerate() {
-                    *out = unmarked(byte, extra + i, len);
-                }
-                Some($native::from_be_bytes(be))
+            fn from_u128(n: u128) -> Option<Self> {
+                n.try_into().ok()
             }
         }
     )*};
@@ -249,54 +235,121 @@ pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferToo
 /// // 300 doesn't fit in a u8
 /// assert_eq!(bovin::decode::<u8>(&[0x80, 0xAC]), Err(DecodeError::Overflow));
 /// ```
+#[inline]
 pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
-    let max_len = T::MAX_LEN;
+    let Some(&first) = bytes.first() else {
+        return Err(DecodeError::IncompleteMarker);
+    };
     // Fast path if it fits on a single byte
-    if let Some(&first) = bytes.first()
-        && first < 0b1000_0000
-    {
+    if first < 0b1000_0000 {
         return Ok((T::from(first), 1));
     }
 
-    // We must retrieve the number of leading 1-bit first
-    let mut extra = 0;
-    let mut marker_ended = false;
-    for &byte in bytes {
-        extra += byte.leading_ones() as usize;
-        if extra >= max_len {
+    // If the marker is less than 8 bytes, the number will fits on a u64,
+    // we'll read all its bytes at once and mask the marker out in one go
+    if first != 0xFF {
+        let len = first.leading_ones() as usize + 1;
+        if len > T::MAX_LEN {
             return Err(DecodeError::Overflow);
         }
-        if byte != 0xFF {
-            marker_ended = true;
-            break;
-        }
+        let word = read_be::<u64, 8>(bytes, len, u64::from_be_bytes)?;
+        let payload = word & ((1 << (7 * len)) - 1);
+        let n = u128::from(payload) + OFFSETS[len];
+        return T::from_u128(n)
+            .map(|n| (n, len))
+            .ok_or(DecodeError::Overflow);
     }
 
-    // If we never saw a 0 after the leading 1s we don't even know the size of the number
-    if !marker_ended {
-        return Err(DecodeError::IncompleteMarker);
+    // Between 9 and 16 bytes the marker ends in the second byte, and the number
+    // fits in a u128
+    if T::MAX_LEN > 8
+        && let Some(&second) = bytes.get(1)
+        && second != 0xFF
+    {
+        let len = 9 + second.leading_ones() as usize;
+        if len > T::MAX_LEN {
+            return Err(DecodeError::Overflow);
+        }
+        let word = read_be::<u128, 16>(bytes, len, u128::from_be_bytes)?;
+        let payload = word & ((1 << (7 * len)) - 1);
+        let n = payload + OFFSETS[len];
+        return T::from_u128(n)
+            .map(|n| (n, len))
+            .ok_or(DecodeError::Overflow);
     }
-    let len = extra + 1;
-    if bytes.len() < len {
+
+    // On 17 to 19 bytes, only for u128s, the marker ends in the third byte.
+    // The number doesn't fit in a u128 with its marker, but its last 16 bytes do
+    if T::MAX_LEN > 16
+        && let &[_, 0xFF, third, ..] = bytes
+    {
+        let len = 17 + third.leading_ones() as usize;
+        if len > T::MAX_LEN {
+            return Err(DecodeError::Overflow);
+        }
+        let Some(number) = bytes.get(..len) else {
+            return Err(DecodeError::MissingBytes {
+                expected: len,
+                remaining: bytes.len(),
+            });
+        };
+        let (high, low) = number.split_at(len - 16);
+        // The bytes before the last 16 are only the marker, except on 19
+        // bytes where the 5 highest bits of the payload must be padding bits set to 0
+        if len == 19 && high[2] & 0b0001_1111 != 0 {
+            return Err(DecodeError::Overflow);
+        }
+        let word = u128::from_be_bytes(low.try_into().unwrap());
+        let payload = word & (u128::MAX >> (128 - (7 * len).min(128)));
+        return payload
+            .checked_add(OFFSETS[len])
+            .and_then(T::from_u128)
+            .map(|n| (n, len))
+            .ok_or(DecodeError::Overflow);
+    }
+
+    // If we didn't go in any of the previous if it means we're going to error out
+    Err(marker_error(bytes, T::MAX_LEN))
+}
+
+/// The first `len` bytes of `bytes` as a big-endian number of `N` bytes, for
+/// `len` in `2..=N`, or the error saying they're not all there.
+#[inline]
+fn read_be<W, const N: usize>(
+    bytes: &[u8],
+    len: usize,
+    from_be_bytes: fn([u8; N]) -> W,
+) -> Result<W, DecodeError>
+where
+    W: core::ops::Shr<usize, Output = W>,
+{
+    // Usually there's at least `N` bytes left: one load, then drop the bytes
+    // after the number
+    if let Some(chunk) = bytes.first_chunk::<N>() {
+        return Ok(from_be_bytes(*chunk) >> (8 * (N - len)));
+    }
+    let Some(number) = bytes.get(..len) else {
         return Err(DecodeError::MissingBytes {
             expected: len,
             remaining: bytes.len(),
         });
-    }
-
-    // Then we can decode the number
-    let n = T::read_payload(&bytes[..len])
-        // And add it its offset back
-        .and_then(|payload| payload.checked_add(T::OFFSETS[len]))
-        .ok_or(DecodeError::Overflow)?;
-    Ok((n, len))
+    };
+    let mut be = [0; N];
+    be[N - len..].copy_from_slice(number);
+    Ok(from_be_bytes(be))
 }
 
-/// The byte at index `i` of a number written on `len` bytes, without its
-/// marker bits.
-fn unmarked(byte: u8, i: usize, len: usize) -> u8 {
-    let marker_bits = len.saturating_sub(8 * i).min(8) as u32;
-    byte & 0xFF_u8.checked_shr(marker_bits).unwrap_or(0)
+/// The error of an encoding that starts with `0xFF` and that [`decode`]
+/// couldn't read: its marker is either too long for `T`, or cut before its
+/// end.
+#[inline(never)]
+fn marker_error(bytes: &[u8], max_len: usize) -> DecodeError {
+    let ones = 8 * bytes.iter().take_while(|&&byte| byte == 0xFF).count();
+    if ones >= max_len {
+        DecodeError::Overflow
+    } else {
+        DecodeError::IncompleteMarker
+    }
 }
 
 /// Why a number couldn't be decoded.
@@ -691,6 +744,10 @@ mod test {
                 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
                 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
             ]),
+            "A 19-byte payload whose only bit set is above the 128 bits of a u128".into(),
+            decoded::<u128>(&[
+                0b11111111, 0b11111111, 0b11000001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]),
             "A marker announcing more bytes than a u128 ever takes".into(),
             decoded::<u128>(&[0xFF; 20]),
             "A whole number whose marker alone is longer than the type".into(),
@@ -711,6 +768,8 @@ mod test {
         u128  11111111 11111111 11000000 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 10000000  →  Err(Overflow)
         The biggest 19-byte payload
         u128  11111111 11111111 11011111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
+        A 19-byte payload whose only bit set is above the 128 bits of a u128
+        u128  11111111 11111111 11000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000  →  Err(Overflow)
         A marker announcing more bytes than a u128 ever takes
         u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
         A whole number whose marker alone is longer than the type
