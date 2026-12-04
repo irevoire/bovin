@@ -2,10 +2,10 @@
 #![no_std]
 #![deny(missing_docs)]
 
-use core::{
-    fmt,
-    ops::{Deref, Sub},
-};
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+use core::{fmt, ops::Sub};
 
 /// The most bytes a number takes, the length of a `u128::MAX`: 7 bits of
 /// the number per byte.
@@ -107,62 +107,6 @@ macro_rules! impl_unsigned {
 
 impl_unsigned!(u8, u16, u32, u64, u128);
 
-/// The bytes of a number, as [`encode`] writes them.
-/// Dereferences to a `[u8]` of at most [`MAX_LEN`] bytes.
-#[derive(Clone, Copy)]
-pub struct Encoded {
-    buf: [u8; MAX_LEN],
-    len: u8,
-}
-
-impl Encoded {
-    /// The bytes of the number.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len as usize]
-    }
-}
-
-impl Deref for Encoded {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl AsRef<[u8]> for Encoded {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl PartialEq for Encoded {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
-    }
-}
-
-impl Eq for Encoded {}
-
-impl PartialOrd for Encoded {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Like the bytes, so like the numbers.
-impl Ord for Encoded {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.as_bytes().cmp(other.as_bytes())
-    }
-}
-
-impl fmt::Debug for Encoded {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.as_bytes().fmt(f)
-    }
-}
-
 /// The number of bytes `n` takes.
 ///
 /// ```
@@ -202,30 +146,72 @@ const fn len_of(n: u128) -> usize {
     len
 }
 
-/// Writes `n` on as few bytes as possible.
+/// Writes `n` on as few bytes as possible, in a new `Vec`.
 ///
 /// ```
-/// assert_eq!(*bovin::encode(42_u8), [42]);
-/// assert_eq!(*bovin::encode(128_u16), [0x80, 0x00]);
-/// assert_eq!(*bovin::encode(300_u16), [0x80, 0xAC]);
+/// assert_eq!(bovin::encode_to_vec(42_u8), [42]);
+/// assert_eq!(bovin::encode_to_vec(300_u16), [0x80, 0xAC]);
 /// ```
-pub fn encode<T: Unsigned>(n: T) -> Encoded {
+#[cfg(feature = "alloc")]
+pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
+    let mut buf = alloc::vec![0; encoded_len(n)];
+    // The buffer is exactly as long as the encoding
+    let len = encode_into(n, &mut buf).unwrap_or_else(|_| unreachable!());
+    debug_assert_eq!(len, buf.len());
+    buf
+}
+
+/// Writes `n` on as few bytes as possible at the start of `out`, and
+/// returns the number of bytes written. The rest of `out` is left untouched.
+///
+/// A buffer of [`MAX_LEN`] bytes, or [`encoded_len(n)`](encoded_len), is
+/// always big enough.
+///
+/// ```
+/// let mut buf = [0; bovin::MAX_LEN];
+///
+/// let len = bovin::encode_into(42_u8, &mut buf).unwrap();
+/// assert_eq!(buf[..len], [42]);
+/// let len = bovin::encode_into(300_u16, &mut buf).unwrap();
+/// assert_eq!(buf[..len], [0x80, 0xAC]);
+/// ```
+///
+/// # Errors
+///
+/// [`BufferTooSmall`] when `out` is smaller than the encoding of `n`.
+/// Nothing is written in this case.
+///
+/// ```
+/// use bovin::BufferTooSmall;
+///
+/// let mut buf = [0; 1];
+/// assert_eq!(
+///     bovin::encode_into(300_u16, &mut buf),
+///     Err(BufferTooSmall { needed: 2, available: 1 }),
+/// );
+/// assert_eq!(buf, [0]);
+/// ```
+pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
     // First we compute the number of bytes required to encode this number
     let len = encoded_len(n);
+    let Some(out) = out.get_mut(..len) else {
+        return Err(BufferTooSmall {
+            needed: len,
+            available: out.len(),
+        });
+    };
     // Then we compute the actual number we need to store
     let to_write = n - T::OFFSETS[len];
 
-    let mut buf = [0; MAX_LEN];
+    // `write_be` only writes the bytes of the type, the marker is or-ed in
+    out.fill(0);
     // The number we writes fits in the `7 * len` low bits
-    to_write.write_be(&mut buf[..len]);
+    to_write.write_be(out);
     // The first len bits are free for the marker
     for marker in 0..len - 1 {
-        buf[marker / 8] |= 0x80 >> (marker % 8);
+        out[marker / 8] |= 0x80 >> (marker % 8);
     }
-    Encoded {
-        buf,
-        len: len as u8,
-    }
+    Ok(len)
 }
 
 /// Reads the number at the start of `bytes`, and returns it with the
@@ -333,6 +319,27 @@ impl fmt::Display for DecodeError {
 
 impl core::error::Error for DecodeError {}
 
+/// The buffer given to [`encode_into`] is too short for the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferTooSmall {
+    /// The length of the number once encoded.
+    pub needed: usize,
+    /// The length of the buffer.
+    pub available: usize,
+}
+
+impl fmt::Display for BufferTooSmall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { needed, available } = self;
+        write!(
+            f,
+            "the varint takes {needed} bytes but the buffer only has {available} bytes"
+        )
+    }
+}
+
+impl core::error::Error for BufferTooSmall {}
+
 #[cfg(test)]
 mod test {
     extern crate std;
@@ -341,10 +348,12 @@ mod test {
 
     use arbtest::arbitrary::{Arbitrary, Unstructured};
 
-    use super::{MAX_LEN, OFFSETS, Unsigned, decode, encode};
+    use super::{BufferTooSmall, MAX_LEN, OFFSETS, Unsigned, decode, encode_into};
 
     fn encoded<T: Unsigned>(n: T) -> Vec<u8> {
-        encode(n).to_vec()
+        let mut buf = [0; MAX_LEN];
+        let len = encode_into(n, &mut buf).unwrap();
+        buf[..len].to_vec()
     }
 
     /// The bytes, in base 2, separated by spaces.
@@ -357,7 +366,7 @@ mod test {
     fn encodings(numbers: impl IntoIterator<Item = u128>) -> String {
         let lines: Vec<_> = numbers
             .into_iter()
-            .map(|n| format!("{n:>39}  {}", bin(&encode(n))))
+            .map(|n| format!("{n:>39}  {}", bin(&encoded(n))))
             .collect();
         lines.join("\n")
     }
@@ -674,5 +683,65 @@ mod test {
         u128  11111111 11111111  →  Err(IncompleteMarker)
         u128  11111111 11111111 11000000  →  Err(MissingBytes { expected: 19, remaining: 3 })
         ");
+    }
+
+    #[test]
+    fn encode_into_needs_room_for_the_whole_number() {
+        // Exactly the right size, and the bytes after the number are untouched
+        let mut buf = [0xAA; 3];
+        assert_eq!(encode_into(300_u16, &mut buf[..2]), Ok(2));
+        assert_eq!(buf, [0x80, 0xAC, 0xAA]);
+
+        // Too small, nothing is written
+        let mut buf = [0xAA; 2];
+        assert_eq!(
+            encode_into(u64::MAX, &mut buf),
+            Err(BufferTooSmall {
+                needed: 10,
+                available: 2
+            })
+        );
+        assert_eq!(buf, [0xAA; 2]);
+        assert_eq!(
+            encode_into(0_u8, &mut []),
+            Err(BufferTooSmall {
+                needed: 1,
+                available: 0
+            })
+        );
+    }
+
+    /// Encodes the first and last number of every length of `T` in a buffer
+    /// full of ones, and checks it gives the same bytes as in a clean one.
+    fn ignores_what_is_in_the_buffer<T>()
+    where
+        T: Unsigned + core::fmt::Debug + TryFrom<u128>,
+    {
+        let from = |n: u128| T::try_from(n).ok().unwrap();
+        let numbers = (1..=T::MAX_LEN).flat_map(|len| {
+            let last = match T::OFFSETS.get(len + 1) {
+                Some(&next) => next - from(1),
+                None => from(u128::MAX >> (128 - 8 * size_of::<T>())),
+            };
+            [T::OFFSETS[len], last]
+        });
+        for n in numbers {
+            let (mut clean, mut dirty) = ([0; MAX_LEN], [0xFF; MAX_LEN]);
+            let len = encode_into(n, &mut clean).unwrap();
+            assert_eq!(encode_into(n, &mut dirty), Ok(len), "{n:?}");
+            assert_eq!(dirty[..len], clean[..len], "{n:?}");
+            assert_eq!(decode::<T>(&dirty[..len]), Ok((n, len)), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn encode_into_ignores_what_is_in_the_buffer() {
+        // Mostly matters when the number takes more bytes than its type:
+        // the bytes before the type's ones are only touched by the marker
+        ignores_what_is_in_the_buffer::<u8>();
+        ignores_what_is_in_the_buffer::<u16>();
+        ignores_what_is_in_the_buffer::<u32>();
+        ignores_what_is_in_the_buffer::<u64>();
+        ignores_what_is_in_the_buffer::<u128>();
     }
 }

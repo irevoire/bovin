@@ -7,19 +7,23 @@ For all X and Y where X < Y, bovin(X) < bovin(Y) in lexicographic order.
 That's typically useful when you want to use small keys to store in a kv-store like [`fiole`](https://docs.rs/fiole).
 Bovin's encoded numbers knows where they ends, so they never read more bytes than needed.
 
-```
-let small = bovin::encode(42_u64);
-let big = bovin::encode(300_u64);
-assert_eq!(*small, [42]);
-assert_eq!(*big, [0x80, 0xAC]);
+```rust
+let small = bovin::encode_to_vec(42_u64);
+let big = bovin::encode_to_vec(300_u64);
+assert_eq!(small, [42]);
+assert_eq!(big, [0b1000_0000, 0b1010_1100]);
 assert!(small < big);
 
 // Decoding says how many bytes the number took
-let mut key = big.to_vec();
+let mut key = big;
 key.extend_from_slice(b"kefir");
 let (n, len) = bovin::decode::<u64>(&key).unwrap();
 assert_eq!((n, &key[len..]), (300, &b"kefir"[..]));
 ```
+
+Bovin is `no_std`. `encode_to_vec` needs the `alloc` feature, enabled by
+default; without an allocator, use `encode_into` and a buffer of
+`bovin::MAX_LEN` bytes.
 
 # The format
 

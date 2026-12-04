@@ -10,6 +10,11 @@ license = "MIT"
 keywords = ["varint", "ordered", "encoding", "no_std"]
 categories = ["encoding", "no-std", "database"]
 
+[features]
+default = ["alloc"]
+# `encode_to_vec`
+alloc = []
+
 [dependencies]
 
 [dev-dependencies]
