@@ -42,7 +42,7 @@ pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed 
 
     /// The number of bits of the number, without its leading zeros.
     #[doc(hidden)]
-    fn bit_len(self) -> u32;
+    fn bit_width(self) -> u32;
 
     #[doc(hidden)]
     fn checked_add(self, rhs: Self) -> Option<Self>;
@@ -76,8 +76,8 @@ macro_rules! impl_unsigned {
                 offsets
             };
 
-            fn bit_len(self) -> u32 {
-                $native::BITS - self.leading_zeros()
+            fn bit_width(self) -> u32 {
+                $native::bit_width(self)
             }
 
             fn checked_add(self, rhs: Self) -> Option<Self> {
@@ -124,7 +124,7 @@ impl_unsigned!(u8, u16, u32, u64, u128, usize);
 /// ```
 pub fn encoded_len<T: Unsigned>(n: T) -> usize {
     // Initial guess doesn't account for the `7` bits we retrieve every bytes.
-    let guess = (n.bit_len() as usize).div_ceil(7).max(1);
+    let guess = (n.bit_width() as usize).div_ceil(7).max(1);
     if n < T::OFFSETS[guess] {
         guess - 1
     } else {
@@ -197,7 +197,20 @@ pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
 /// );
 /// assert_eq!(buf, [0]);
 /// ```
+#[inline]
 pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
+    // Fast path if it fits on a single byte: it's written as itself
+    if n.bit_width() <= 7 {
+        let Some(first) = out.first_mut() else {
+            return Err(BufferTooSmall {
+                needed: 1,
+                available: 0,
+            });
+        };
+        n.write_be(core::slice::from_mut(first));
+        return Ok(1);
+    }
+
     // First we compute the number of bytes required to encode this number
     let len = encoded_len(n);
     let Some(out) = out.get_mut(..len) else {
