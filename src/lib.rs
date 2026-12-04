@@ -250,23 +250,20 @@ pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
     let mut marker_ended = false;
     for &byte in bytes {
         extra += byte.leading_ones() as usize;
+        if extra >= max_len {
+            return Err(DecodeError::Overflow);
+        }
         if byte != 0xFF {
             marker_ended = true;
             break;
         }
-        if extra >= max_len {
-            break;
-        }
     }
 
-    let len = extra + 1;
     // If we never saw a 0 after the leading 1s we don't even know the size of the number
     if !marker_ended {
         return Err(DecodeError::IncompleteMarker);
     }
-    if len > max_len {
-        return Err(DecodeError::Overflow);
-    }
+    let len = extra + 1;
     if bytes.len() < len {
         return Err(DecodeError::MissingBytes {
             expected: len,
@@ -354,7 +351,7 @@ mod test {
 
     use arbtest::arbitrary::{Arbitrary, Unstructured};
 
-    use super::{BufferTooSmall, MAX_LEN, OFFSETS, Unsigned, decode, encode_into};
+    use super::{BufferTooSmall, DecodeError, MAX_LEN, OFFSETS, Unsigned, decode, encode_into};
 
     fn encoded<T: Unsigned>(n: T) -> Vec<u8> {
         let mut buf = [0; MAX_LEN];
@@ -508,7 +505,7 @@ mod test {
     /// Round trip, ordering and self-delimitation of `T` on arbitrary numbers.
     fn check<T>(u: &mut Unstructured) -> arbtest::arbitrary::Result<()>
     where
-        T: Unsigned + Ord + core::fmt::Debug + for<'a> Arbitrary<'a>,
+        T: Unsigned + core::fmt::Debug + for<'a> Arbitrary<'a>,
     {
         let n: T = u.arbitrary()?;
         let m: T = u.arbitrary()?;
@@ -607,6 +604,33 @@ mod test {
 
     #[test]
     fn a_number_can_be_read_as_any_type_it_fits_in() {
+        /// `bytes`, the encoding of `n`, read as a `T`: `n` if it fits.
+        /// And `n` written as a `T` gives the same bytes.
+        fn same_as<T>(n: u128, bytes: &[u8])
+        where
+            T: Unsigned + core::fmt::Debug + TryFrom<u128>,
+        {
+            let as_t = T::try_from(n).ok();
+            let expected = as_t.map(|t| (t, bytes.len())).ok_or(DecodeError::Overflow);
+            assert_eq!(decode::<T>(bytes), expected, "{n}");
+            if let Some(t) = as_t {
+                assert_eq!(encoded(t), bytes, "{n}");
+            }
+        }
+
+        arbtest::arbtest(|u| {
+            // Mostly small numbers, so that they fit in the small types
+            let n = u.arbitrary::<u128>()? >> u.int_in_range(0..=127)?;
+            let bytes = encoded(n);
+            same_as::<u8>(n, &bytes);
+            same_as::<u16>(n, &bytes);
+            same_as::<u32>(n, &bytes);
+            same_as::<u64>(n, &bytes);
+            same_as::<u128>(n, &bytes);
+            same_as::<usize>(n, &bytes);
+            Ok(())
+        });
+
         let bytes = encoded(300_u16);
         let lines = [
             decoded::<u8>(&bytes),
@@ -656,6 +680,8 @@ mod test {
             ]),
             "A marker announcing more bytes than a u128 ever takes".into(),
             decoded::<u128>(&[0xFF; 20]),
+            "A whole number whose marker alone is longer than the type".into(),
+            decoded::<u32>(&encoded(u64::MAX)),
         ];
         insta::assert_snapshot!(lines.join("\n"), @"
         65 536 takes 3 bytes, like u16::MAX, but doesn't fit in a u16
@@ -673,7 +699,9 @@ mod test {
         The biggest 19-byte payload
         u128  11111111 11111111 11011111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
         A marker announcing more bytes than a u128 ever takes
-        u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(IncompleteMarker)
+        u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
+        A whole number whose marker alone is longer than the type
+         u32  11111111 10000000 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111111  →  Err(Overflow)
         ");
     }
 
@@ -758,5 +786,40 @@ mod test {
         ignores_what_is_in_the_buffer::<u64>();
         ignores_what_is_in_the_buffer::<u128>();
         ignores_what_is_in_the_buffer::<usize>();
+    }
+
+    #[test]
+    fn concatenated_numbers_sort_like_tuples() {
+        // No encoding is the prefix of another one: a key made of several
+        // numbers sorts like the list of its numbers, and reads back as it
+        fn numbers(u: &mut Unstructured) -> arbtest::arbitrary::Result<Vec<u128>> {
+            let len = u.int_in_range(0..=8)?;
+            (0..len)
+                .map(|_| {
+                    // Many small numbers, to often get equal ones
+                    let shift = u.int_in_range(0..=128)?;
+                    Ok(u.arbitrary::<u128>()?.checked_shr(shift).unwrap_or(0))
+                })
+                .collect()
+        }
+        fn key(numbers: &[u128]) -> Vec<u8> {
+            numbers.iter().flat_map(|&n| encoded(n)).collect()
+        }
+
+        arbtest::arbtest(|u| {
+            let (a, b) = (numbers(u)?, numbers(u)?);
+            let (key_a, key_b) = (key(&a), key(&b));
+            assert_eq!(a.cmp(&b), key_a.cmp(&key_b), "{a:?} vs {b:?}");
+
+            let mut rest = &key_a[..];
+            let mut read = Vec::new();
+            while !rest.is_empty() {
+                let (n, len) = decode::<u128>(rest).unwrap();
+                read.push(n);
+                rest = &rest[len..];
+            }
+            assert_eq!(read, a);
+            Ok(())
+        });
     }
 }
