@@ -250,14 +250,23 @@ pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
 
     // We must retrieve the number of leading 1-bit first
     let mut extra = 0;
-    for byte in bytes {
+    let mut marker_ended = false;
+    for &byte in bytes {
         extra += byte.leading_ones() as usize;
-        if *byte != 0xFF || extra >= max_len {
+        if byte != 0xFF {
+            marker_ended = true;
+            break;
+        }
+        if extra >= max_len {
             break;
         }
     }
-    // Then we can decode the number
+
     let len = extra + 1;
+    // If we never saw a 0 after the leading 1s we don't even know the size of the number
+    if !marker_ended {
+        return Err(DecodeError::IncompleteMarker);
+    }
     if len > max_len {
         return Err(DecodeError::Overflow);
     }
@@ -268,6 +277,7 @@ pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
         });
     }
 
+    // Then we can decode the number
     let n = T::read_payload(&bytes[..len])
         // And add it its offset back
         .and_then(|payload| payload.checked_add(T::OFFSETS[len]))
@@ -285,6 +295,8 @@ fn unmarked(byte: u8, i: usize, len: usize) -> u8 {
 /// Why a number couldn't be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
+    /// The bytes ended before we colud read the full marker.
+    IncompleteMarker,
     /// The encoding announces `expected` bytes, only `remaining` are left.
     MissingBytes {
         /// The length of the number, as its marker says.
@@ -299,6 +311,9 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DecodeError::IncompleteMarker => {
+                f.write_str("the bytes ended before we could read the full marker")
+            }
             DecodeError::MissingBytes {
                 expected,
                 remaining,
@@ -630,7 +645,7 @@ mod test {
         The biggest 19-byte payload
         u128  11111111 11111111 11011111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
         A marker announcing more bytes than a u128 ever takes
-        u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
+        u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(IncompleteMarker)
         ");
     }
 
@@ -639,10 +654,20 @@ mod test {
         let lines = [
             decoded::<u64>(&[0b11000000, 0b01000000]),
             decoded::<u64>(&[]),
+            // u64::MAX takes 10 bytes, its marker spans the first 2
+            decoded::<u64>(&encoded(u64::MAX)[..1]),
+            decoded::<u128>(&encoded(u128::MAX)[..1]),
+            decoded::<u128>(&encoded(u128::MAX)[..2]),
+            // Once the marker is complete, the length is known
+            decoded::<u128>(&encoded(u128::MAX)[..3]),
         ];
         insta::assert_snapshot!(lines.join("\n"), @"
-        u64  11000000 01000000  →  Err(MissingBytes { expected: 3, remaining: 2 })
-        u64    →  Err(MissingBytes { expected: 1, remaining: 0 })
+         u64  11000000 01000000  →  Err(MissingBytes { expected: 3, remaining: 2 })
+         u64    →  Err(IncompleteMarker)
+         u64  11111111  →  Err(IncompleteMarker)
+        u128  11111111  →  Err(IncompleteMarker)
+        u128  11111111 11111111  →  Err(IncompleteMarker)
+        u128  11111111 11111111 11000000  →  Err(MissingBytes { expected: 19, remaining: 3 })
         ");
     }
 }
