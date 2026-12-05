@@ -233,6 +233,44 @@ pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferToo
     Ok(len)
 }
 
+/// Appends `n` at the end of `out`, on as few bytes as possible, and
+/// returns the number of bytes written.
+///
+/// ```
+/// let mut key = b"user".to_vec();
+/// assert_eq!(bovin::encode_extend_vec(42_u64, &mut key), 1);
+/// assert_eq!(bovin::encode_extend_vec(300_u64, &mut key), 2);
+/// assert_eq!(key, [b'u', b's', b'e', b'r', 42, 0x80, 0xAC]);
+/// ```
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn encode_extend_vec<T: Unsigned>(n: T, out: &mut alloc::vec::Vec<u8>) -> usize {
+    // Fast path if it fits on a single byte: it's written as itself
+    if n.bit_width() <= 7 {
+        out.push(n.to_u128() as u8);
+        return 1;
+    }
+
+    // Same as `encode_into`, but the bytes are appended straight from the word
+    let len = encoded_len(n);
+    let payload = (n - T::OFFSETS[len]).to_u128();
+
+    if len <= 8 {
+        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
+        let word = payload as u64 | marker;
+        out.extend_from_slice(&word.to_be_bytes()[8 - len..]);
+    } else if len <= 16 {
+        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
+        let word = payload | marker;
+        out.extend_from_slice(&word.to_be_bytes()[16 - len..]);
+    } else {
+        let (high_marker, low_marker) = LONG_MARKERS[len - 17];
+        out.extend_from_slice(&high_marker[..len - 16]);
+        out.extend_from_slice(&(payload | low_marker).to_be_bytes());
+    }
+    len
+}
+
 /// The marker of the numbers written on 17, 18 and 19 bytes: their first
 /// `len - 16` bytes, and its end in their last 16 bytes.
 const LONG_MARKERS: [([u8; 3], u128); 3] = [
@@ -885,6 +923,39 @@ mod test {
         ignores_what_is_in_the_buffer::<u64>();
         ignores_what_is_in_the_buffer::<u128>();
         ignores_what_is_in_the_buffer::<usize>();
+    }
+
+    /// Appends the first and last number of every length of `T` after some
+    /// bytes, and checks it gives the same bytes as `encode_into`.
+    fn extend_matches_encode_into<T>()
+    where
+        T: Unsigned + core::fmt::Debug + TryFrom<u128>,
+    {
+        let from = |n: u128| T::try_from(n).ok().unwrap();
+        let numbers = (1..=T::MAX_LEN).flat_map(|len| {
+            let last = match T::OFFSETS.get(len + 1) {
+                Some(&next) => next - from(1),
+                None => from(u128::MAX >> (128 - 8 * size_of::<T>())),
+            };
+            [T::OFFSETS[len], last]
+        });
+        for n in numbers {
+            let mut out = std::vec![0xAA; 3];
+            let len = super::encode_extend_vec(n, &mut out);
+            assert_eq!(out[..3], [0xAA; 3], "{n:?}");
+            assert_eq!(out[3..], encoded(n), "{n:?}");
+            assert_eq!(len, out.len() - 3, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn encode_extend_matches_encode_into() {
+        extend_matches_encode_into::<u8>();
+        extend_matches_encode_into::<u16>();
+        extend_matches_encode_into::<u32>();
+        extend_matches_encode_into::<u64>();
+        extend_matches_encode_into::<u128>();
+        extend_matches_encode_into::<usize>();
     }
 
     #[test]
