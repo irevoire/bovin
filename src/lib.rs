@@ -53,6 +53,10 @@ pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed 
 
     /// `None` when `n` doesn't fit in `Self`.
     #[doc(hidden)]
+    fn from_u64(n: u64) -> Option<Self>;
+
+    /// `None` when `n` doesn't fit in `Self`.
+    #[doc(hidden)]
     fn from_u128(n: u128) -> Option<Self>;
 }
 
@@ -84,6 +88,10 @@ macro_rules! impl_unsigned {
 
             fn to_u128(self) -> u128 {
                 self as u128
+            }
+
+            fn from_u64(n: u64) -> Option<Self> {
+                n.try_into().ok()
             }
 
             fn from_u128(n: u128) -> Option<Self> {
@@ -271,8 +279,10 @@ pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
         }
         let word = read_be::<u64, 8>(bytes, len, u64::from_be_bytes)?;
         let payload = word & ((1 << (7 * len)) - 1);
-        let n = u128::from(payload) + OFFSETS[len];
-        return T::from_u128(n)
+        // Both the payload and the offset are below 2^56, so their sum can't
+        // overflow a u64
+        let n = payload + <u64 as Unsigned>::OFFSETS[len];
+        return T::from_u64(n)
             .map(|n| (n, len))
             .ok_or(DecodeError::Overflow);
     }
