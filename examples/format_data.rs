@@ -16,10 +16,10 @@
 //!
 //! This script converts the json lines into three files we're going to uses for the benchmarks,
 //! all the numbers are written one after the others in little-endian and that's what they contains:
-//! - `timestamps.bin`: the `time` of every reading, even the errors, as a
+//! - `timestamps.bin.zst`: the `time` of every reading, even the errors, as a
 //!   `u64` of microseconds since the Unix epoch.
-//! - `temperatures.bin`: the `temperature` in tenths of a degree, as a `u16`.
-//! - `humidities.bin`: the `humidity` in tenths of a percent, as a `u16`.
+//! - `temperatures.bin.zst`: the `temperature` in tenths of a degree, as a `u16`.
+//! - `humidities.bin.zst`: the `humidity` in tenths of a percent, as a `u16`.
 //!
 //! `cargo run --release --example format_data -- [input] [output dir]`,
 //! by default `data.jsonl` and `data/`.
@@ -45,7 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = args.next().unwrap_or_else(|| "data".into());
     fs::create_dir_all(&output)?;
 
-    let create = |name| File::create(format!("{output}/{name}")).map(BufWriter::new);
+    let create = |name| -> std::io::Result<_> {
+        let file = File::create(format!("{output}/{name}.zst"))?;
+        Ok(BufWriter::new(zstd::Encoder::new(file, 19)?))
+    };
     let mut timestamps = create("timestamps.bin")?;
     let mut temperatures = create("temperatures.bin")?;
     let mut humidities = create("humidities.bin")?;
@@ -61,8 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    for mut file in [timestamps, temperatures, humidities] {
-        file.flush()?;
+    for file in [timestamps, temperatures, humidities] {
+        file.into_inner().map_err(|e| e.into_error())?.finish()?;
     }
     Ok(())
 }
