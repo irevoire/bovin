@@ -11,6 +11,9 @@
 //!   `u16`: they're written as a `u32`, like a user of bijou would do.
 //! - `baseline`: the same batches as fixed-width big-endian `u64`s, the
 //!   fastest ordered encoding, which doesn't compress anything.
+//! - `real`: every number of the real-life files of `data/` (see
+//!   `examples/format_data.rs`), written in order then read back, with
+//!   bovin, bijou and the fixed-width baseline of their own type.
 
 mod common;
 
@@ -46,6 +49,20 @@ fn print_sizes() {
     row::<u32>("u32");
     row::<u64>("u64");
     row::<u128>("u128");
+
+    fn real<D: Dataset<Num: Bijou>>() {
+        let numbers = real_numbers::<D>();
+        let bovin: usize = numbers.iter().map(|&n| bovin::encoded_len(n)).sum();
+        let bijou: usize = numbers
+            .iter()
+            .map(|&n| bijoux::Encode::encoded_len(<D::Num as Bijou>::As::from(n)))
+            .sum();
+        let avg = |total: usize| total as f64 / numbers.len() as f64;
+        println!("{:<15}{:>8.2}{:>8.2}", D::NAME, avg(bovin), avg(bijou));
+    }
+    real::<Timestamps>();
+    real::<Temperatures>();
+    real::<Humidities>();
     println!();
 }
 
@@ -211,5 +228,115 @@ mod baseline {
                 black_box(u64::from_be_bytes(chunk));
             }
         });
+    }
+}
+
+/// Every number of the real-life files, written in order then read back.
+mod real {
+    use super::*;
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn encode<D: Dataset>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let mut out = vec![u8::MAX; numbers.len() * bovin::MAX_LEN];
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                let mut pos = 0;
+                for &n in black_box(&numbers) {
+                    pos += bovin::encode_into(n, &mut out[pos..]).unwrap();
+                }
+                black_box(&out);
+                pos
+            });
+    }
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn decode<D: Dataset>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let mut bytes = Vec::new();
+        for &n in &numbers {
+            bovin::encode_extend_vec(n, &mut bytes);
+        }
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                let mut rest = black_box(&bytes[..]);
+                while !rest.is_empty() {
+                    let (n, len) = bovin::decode::<D::Num>(rest).unwrap();
+                    black_box(n);
+                    rest = &rest[len..];
+                }
+            });
+    }
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn bijou_encode<D: Dataset<Num: Bijou>>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let mut out = vec![0; numbers.len() * bovin::MAX_LEN];
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                let mut pos = 0;
+                for &n in black_box(&numbers) {
+                    let bytes = bijoux::Encode::encoded_bytes(<D::Num as Bijou>::As::from(n));
+                    let bytes = bytes.as_ref();
+                    out[pos..pos + bytes.len()].copy_from_slice(bytes);
+                    pos += bytes.len();
+                }
+                black_box(&out);
+                pos
+            });
+    }
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn bijou_decode<D: Dataset<Num: Bijou>>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let mut bytes = Vec::new();
+        for &n in &numbers {
+            bijoux::Encode::encode(<D::Num as Bijou>::As::from(n), &mut bytes);
+        }
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                let mut rest = black_box(&bytes[..]);
+                while !rest.is_empty() {
+                    let (n, len) = <<D::Num as Bijou>::As as bijoux::Decode>::decode(rest).unwrap();
+                    black_box(D::Num::try_from(n).unwrap());
+                    rest = &rest[len..];
+                }
+            });
+    }
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn baseline_encode<D: Dataset>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let size = size_of::<D::Num>();
+        let mut out = vec![u8::MAX; numbers.len() * size];
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                for (chunk, &n) in out.chunks_exact_mut(size).zip(black_box(&numbers)) {
+                    n.write_be(chunk);
+                }
+                black_box(&out);
+            });
+    }
+
+    #[divan::bench(types = [Timestamps, Temperatures, Humidities])]
+    fn baseline_decode<D: Dataset>(bencher: Bencher) {
+        let numbers = real_numbers::<D>();
+        let size = size_of::<D::Num>();
+        let mut bytes = vec![0; numbers.len() * size];
+        for (chunk, &n) in bytes.chunks_exact_mut(size).zip(&numbers) {
+            n.write_be(chunk);
+        }
+        bencher
+            .counter(ItemsCount::new(numbers.len()))
+            .bench_local(|| {
+                for chunk in black_box(&bytes).chunks_exact(size) {
+                    black_box(D::Num::read_be(chunk));
+                }
+            });
     }
 }

@@ -1,11 +1,14 @@
 //! Instructions, cache and branch counts, with gungraun under Valgrind.
 //! Needs Valgrind, and the runner of the same version as the `gungraun`
 //! dev-dependency: `cargo install gungraun-runner --version 0.20.1`.
-//! Run with `cargo bench --bench gungraun`.
+//! Run with `cargo bench --bench gungraun`, add `-- '*real*'` (a wildcard
+//! pattern) for a subset.
 //!
 //! Same benchmarks as the divan ones:
 //! - `single`: one number, for each length it takes once encoded.
 //! - `stream`: a batch of numbers written one after the other, then read back.
+//! - `real`: every number of the real-life files of `data/`, written in order
+//!   then read back. Millions of numbers: slow under Valgrind.
 
 mod common;
 
@@ -155,4 +158,55 @@ library_benchmark_group!(
     ]
 );
 
-main!(library_benchmark_groups = single, stream);
+/// Every number of the dataset `D`, and a buffer big enough for all of them.
+fn real_to_encode<D: Dataset>() -> (Vec<D::Num>, Vec<u8>) {
+    let numbers = real_numbers::<D>();
+    let out = vec![0; numbers.len() * bovin::MAX_LEN];
+    (numbers, out)
+}
+
+/// Every number of the dataset `D`, written one after the other.
+fn real_to_decode<D: Dataset>() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for n in real_numbers::<D>() {
+        bovin::encode_extend_vec(n, &mut bytes);
+    }
+    bytes
+}
+
+/// The `real` benchmarks of each dataset, one function each, like `stream`.
+macro_rules! real_benches {
+    ($($dataset:ty => $encode:ident, $decode:ident;)*) => {$(
+        #[library_benchmark]
+        #[bench::all(setup = real_to_encode::<$dataset>)]
+        fn $encode((numbers, mut out): (Vec<<$dataset as Dataset>::Num>, Vec<u8>)) -> usize {
+            black_box(encode_all(black_box(&numbers), black_box(&mut out)))
+        }
+
+        #[library_benchmark]
+        #[bench::all(setup = real_to_decode::<$dataset>)]
+        fn $decode(bytes: Vec<u8>) {
+            decode_all::<<$dataset as Dataset>::Num>(black_box(&bytes));
+        }
+    )*};
+}
+
+real_benches! {
+    Timestamps => encode_timestamps, decode_timestamps;
+    Temperatures => encode_temperatures, decode_temperatures;
+    Humidities => encode_humidities, decode_humidities;
+}
+
+library_benchmark_group!(
+    name = real,
+    benchmarks = [
+        encode_timestamps,
+        encode_temperatures,
+        encode_humidities,
+        decode_timestamps,
+        decode_temperatures,
+        decode_humidities
+    ]
+);
+
+main!(library_benchmark_groups = single, stream, real);

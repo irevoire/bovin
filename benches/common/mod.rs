@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 /// The lengths a `u64` takes, in bytes.
 pub const U64_LENS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -27,6 +27,12 @@ pub const DISTS: [&str; 5] = ["micro", "tiny", "small", "mixed", "uniform"];
 pub trait Number: bovin::Unsigned + Send + Sync {
     const BITS: u32;
     fn truncate(n: u128) -> Self;
+    /// Reads it from exactly `size_of::<Self>()` little-endian bytes.
+    fn from_le_slice(bytes: &[u8]) -> Self;
+    /// Writes it as exactly `size_of::<Self>()` big-endian bytes.
+    fn write_be(self, out: &mut [u8]);
+    /// Reads it from exactly `size_of::<Self>()` big-endian bytes.
+    fn read_be(bytes: &[u8]) -> Self;
 }
 
 macro_rules! impl_number {
@@ -35,6 +41,15 @@ macro_rules! impl_number {
             const BITS: u32 = <$ty>::BITS;
             fn truncate(n: u128) -> Self {
                 n as $ty
+            }
+            fn from_le_slice(bytes: &[u8]) -> Self {
+                <$ty>::from_le_bytes(bytes.try_into().unwrap())
+            }
+            fn write_be(self, out: &mut [u8]) {
+                out.copy_from_slice(&self.to_be_bytes());
+            }
+            fn read_be(bytes: &[u8]) -> Self {
+                <$ty>::from_be_bytes(bytes.try_into().unwrap())
             }
         }
     )*};
@@ -59,4 +74,49 @@ pub fn numbers<T: Number>(dist: &str) -> Vec<T> {
             T::truncate(n)
         })
         .collect()
+}
+
+/// One of the real-life files of `data/`, made by `examples/format_data.rs`
+/// from the readings of a temperature server.
+pub trait Dataset {
+    /// The type its numbers are stored as.
+    type Num: Number;
+    /// The file is `data/{NAME}.bin.zst`.
+    const NAME: &str;
+}
+
+/// The time of every reading, in microseconds since the Unix epoch, in the
+/// order the server received them.
+pub struct Timestamps;
+
+impl Dataset for Timestamps {
+    type Num = u64;
+    const NAME: &str = "timestamps";
+}
+
+/// The temperature of every successful reading, in tenths of a degree.
+pub struct Temperatures;
+
+impl Dataset for Temperatures {
+    type Num = u16;
+    const NAME: &str = "temperatures";
+}
+
+/// The humidity of every successful reading, in tenths of a percent.
+pub struct Humidities;
+
+impl Dataset for Humidities {
+    type Num = u16;
+    const NAME: &str = "humidities";
+}
+
+/// Every number of the dataset `D`, in the order of its file.
+/// We allocate everything all at once in RAM to be sure we don't add noise to the benchmark
+pub fn real_numbers<D: Dataset>() -> Vec<D::Num> {
+    let path = format!("{}/data/{}.bin.zst", env!("CARGO_MANIFEST_DIR"), D::NAME);
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("can't open {path}: {e}"));
+    let bytes = zstd::decode_all(file).unwrap();
+    let chunks = bytes.chunks_exact(size_of::<D::Num>());
+    assert!(chunks.remainder().is_empty(), "{path} is truncated");
+    chunks.map(D::Num::from_le_slice).collect()
 }
