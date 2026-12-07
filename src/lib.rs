@@ -5,11 +5,10 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-use core::{fmt, ops::Sub};
+use core::fmt;
 
-/// The most bytes a number takes, the length of a `u128::MAX`: 7 bits of
-/// the number per byte.
-pub const MAX_LEN: usize = 128_usize.div_ceil(7);
+/// The most bytes a number takes, the length of a `u128::MAX`.
+pub const MAX_LEN: usize = LENS[ROWS - 1];
 
 mod sealed {
     pub trait Sealed {}
@@ -31,21 +30,9 @@ mod sealed {
 /// [`MAX_LEN`](Unsigned::MAX_LEN) is part of its public API.
 /// Its hidden items and its supertraits are implementation details that may change in
 /// any release, patches releases included.
-pub trait Unsigned: Copy + Ord + From<u8> + Sub<Output = Self> + sealed::Sealed + 'static {
+pub trait Unsigned: Copy + Ord + From<u8> + sealed::Sealed + 'static {
     /// The most bytes a number of this type takes.
     const MAX_LEN: usize;
-
-    /// `OFFSETS[len]` is the first number written on `len` bytes, for `len`
-    /// in `1..=MAX_LEN`. They all fit: `MAX` is written on `MAX_LEN` bytes.
-    #[doc(hidden)]
-    const OFFSETS: &'static [Self];
-
-    /// The number of bits of the number, without its leading zeros.
-    #[doc(hidden)]
-    fn bit_width(self) -> u32;
-
-    #[doc(hidden)]
-    fn checked_add(self, rhs: Self) -> Option<Self>;
 
     /// The number, in a u128. All the types fit.
     #[doc(hidden)]
@@ -65,35 +52,19 @@ macro_rules! impl_unsigned {
         impl sealed::Sealed for $native {}
 
         impl Unsigned for $native {
-            const MAX_LEN: usize = len_of($native::MAX as u128);
+            const MAX_LEN: usize = LENS[row_of_const($native::MAX as u128)];
 
-            const OFFSETS: &'static [Self] = &{
-                // Computed at compile time from the u128 offsets
-                let mut offsets = [0; len_of($native::MAX as u128) + 1];
-                let mut len = 1;
-                while len < offsets.len() {
-                    offsets[len] = OFFSETS[len] as $native;
-                    len += 1;
-                }
-                offsets
-            };
-
-            fn bit_width(self) -> u32 {
-                $native::bit_width(self)
-            }
-
-            fn checked_add(self, rhs: Self) -> Option<Self> {
-                $native::checked_add(self, rhs)
-            }
-
+            #[inline]
             fn to_u128(self) -> u128 {
                 self as u128
             }
 
+            #[inline]
             fn from_u64(n: u64) -> Option<Self> {
                 n.try_into().ok()
             }
 
+            #[inline]
             fn from_u128(n: u128) -> Option<Self> {
                 n.try_into().ok()
             }
@@ -103,57 +74,135 @@ macro_rules! impl_unsigned {
 
 impl_unsigned!(u8, u16, u32, u64, u128, usize);
 
-/// The number of bytes `n` takes.
-///
-/// ```
-/// assert_eq!(bovin::encoded_len(127_u32), 1);
-/// assert_eq!(bovin::encoded_len(128_u32), 2);
-/// assert_eq!(bovin::encoded_len(16_511_u32), 2);
-/// assert_eq!(bovin::encoded_len(16_512_u32), 3);
-/// assert_eq!(bovin::encoded_len(u64::MAX), 10);
-/// ```
-pub fn encoded_len<T: Unsigned>(n: T) -> usize {
-    // Initial guess doesn't account for the `7` bits we retrieve every bytes.
-    let guess = (n.bit_width() as usize).div_ceil(7).max(1);
-    if n < T::OFFSETS[guess] {
-        guess - 1
-    } else {
-        guess
-    }
-}
+// The format of the first byte for all supported byte sizes:
+//
+// row  bytes  first byte   payload bits
+//  0     1    < 1110_0xxx  the number itself, 0 to 223
+//  1     2    1110_0xxx    11
+//  2     3    1110_1xxx    19
+//  3     5    1111_0xxx    35
+//  4     6    1111_100x    41
+//  5     8    1111_101x    57
+//  6     9    1111_110x    65
+//  7     17   1111_111x    129
+//
+// `x` are the payload bits.
 
-/// `OFFSETS[len]` is the first number written on `len` bytes, for `len` in
-/// `1..=MAX_LEN`: the count of numbers on all the shorter lengths.
-const OFFSETS: [u128; MAX_LEN + 1] = {
-    let mut offsets = [0; MAX_LEN + 1];
-    let mut len = 2;
-    while len <= MAX_LEN {
-        offsets[len] = offsets[len - 1] + (1 << (7 * (len - 1)));
-        len += 1;
+/// The number of rows.
+const ROWS: usize = 8;
+
+/// All the available byte sizes.
+const LENS: [usize; ROWS] = [1, 2, 3, 5, 6, 8, 9, 17];
+
+/// All the tags available.
+/// Since the first row has no tag it's not there (hence the `ROWS - 1`) but
+/// in `SINGLE_BYTE_END` instead.
+const TAGS: [u8; ROWS - 1] = [
+    0b1110_0000,
+    0b1110_1000,
+    0b1111_0000,
+    0b1111_1000,
+    0b1111_1010,
+    0b1111_1100,
+    0b1111_1110,
+];
+
+/// As long as we're below this value we can return number unchanged.
+const LAST_VALUE_BEFORE_TAG: u8 = TAGS[0];
+
+/// The available bits for each kind of tags.
+const BITS: [u32; ROWS] = {
+    let mut bits = [0; ROWS];
+    let mut row = 1;
+    while row < ROWS {
+        // The bits of the tag that can change before it reaches the next one
+        let next = if row + 1 < ROWS {
+            TAGS[row] as u32
+        } else {
+            0x100
+        };
+        let tag_bits = (next - TAGS[row - 1] as u32).trailing_zeros();
+        bits[row] = tag_bits + 8 * (LENS[row] as u32 - 1);
+        row += 1;
+    }
+    bits
+};
+
+/// The offset used for each tags.
+/// Stored as a `u128` here, but available as a `u64` below.
+const OFFSETS: [u128; ROWS] = {
+    let mut offsets = [0; ROWS];
+    offsets[1] = LAST_VALUE_BEFORE_TAG as u128;
+    let mut row = 2;
+    while row < ROWS {
+        offsets[row] = offsets[row - 1] + (1 << BITS[row - 1]);
+        row += 1;
     }
     offsets
 };
 
-const fn len_of(n: u128) -> usize {
-    let mut len = 1;
-    while len < MAX_LEN && n >= OFFSETS[len + 1] {
-        len += 1;
+/// The offset used for each tags.
+const OFFSETS_64: [u64; ROWS - 1] = {
+    let mut offsets = [0; ROWS - 1];
+    let mut row = 0;
+    while row < ROWS - 1 {
+        offsets[row] = OFFSETS[row] as u64;
+        row += 1;
     }
-    len
+    offsets
+};
+
+/// The row of `n` at compile time.
+const fn row_of_const(n: u128) -> usize {
+    let mut row = 0;
+    while row + 1 < ROWS && n >= OFFSETS[row + 1] {
+        row += 1;
+    }
+    row
 }
 
-/// Writes `n` on as few bytes as possible, in a new `Vec`.
+/// The row of `n`.
+#[inline]
+fn row_of(n: u128) -> usize {
+    if let Ok(n) = u64::try_from(n) {
+        // Counts the rows `n` is past, without branches
+        OFFSETS_64[1..].iter().map(|&o| (n >= o) as usize).sum()
+    } else if n < OFFSETS[ROWS - 1] {
+        ROWS - 2
+    } else {
+        ROWS - 1
+    }
+}
+
+/// The number of bytes `n` takes.
+///
+/// ```
+/// assert_eq!(bovin::encoded_len(223_u32), 1);
+/// assert_eq!(bovin::encoded_len(224_u32), 2);
+/// assert_eq!(bovin::encoded_len(2_271_u32), 2);
+/// assert_eq!(bovin::encoded_len(2_272_u32), 3);
+/// assert_eq!(bovin::encoded_len(u64::MAX), 9);
+/// ```
+#[inline]
+pub fn encoded_len<T: Unsigned>(n: T) -> usize {
+    let n = n.to_u128();
+    if n < OFFSETS[1] {
+        1
+    } else {
+        LENS[row_of(n)]
+    }
+}
+
+/// Allocate a new `Vec` containing `n` encoded with bovin.
 ///
 /// ```
 /// assert_eq!(bovin::encode_to_vec(42_u8), [42]);
-/// assert_eq!(bovin::encode_to_vec(300_u16), [0x80, 0xAC]);
+/// assert_eq!(bovin::encode_to_vec(300_u16), [0xE0, 0x4C]);
 /// ```
 #[cfg(feature = "alloc")]
 pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
-    let mut buf = alloc::vec![0; encoded_len(n)];
-    // The buffer is exactly as long as the encoding
-    let len = encode_into(n, &mut buf).unwrap_or_else(|_| unreachable!());
-    debug_assert_eq!(len, buf.len());
+    let mut buf = alloc::vec::Vec::with_capacity(encoded_len(n));
+    encode_extend_vec(n, &mut buf);
     buf
 }
 
@@ -169,7 +218,7 @@ pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
 /// let len = bovin::encode_into(42_u8, &mut buf).unwrap();
 /// assert_eq!(buf[..len], [42]);
 /// let len = bovin::encode_into(300_u16, &mut buf).unwrap();
-/// assert_eq!(buf[..len], [0x80, 0xAC]);
+/// assert_eq!(buf[..len], [0xE0, 0x4C]);
 /// ```
 ///
 /// # Errors
@@ -189,48 +238,68 @@ pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
 /// ```
 #[inline]
 pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferTooSmall> {
-    // Fast path if it fits on a single byte: it's written as itself
-    if n.bit_width() <= 7 {
+    let n = n.to_u128();
+    // Shortcut if `n` fit on a single byte
+    if n < OFFSETS[1] {
         let Some(first) = out.first_mut() else {
             return Err(BufferTooSmall {
                 needed: 1,
                 available: 0,
             });
         };
-        *first = n.to_u128() as u8;
+        *first = n as u8;
         return Ok(1);
     }
 
-    // First we compute the number of bytes required to encode this number
-    let len = encoded_len(n);
+    let row = row_of(n);
+    let len = LENS[row];
     let Some(out) = out.get_mut(..len) else {
         return Err(BufferTooSmall {
             needed: len,
             available: out.len(),
         });
     };
-    // Then we compute the actual number we need to store
-    let payload = (n - T::OFFSETS[len]).to_u128();
-
+    let payload = n - OFFSETS[row];
     if len <= 8 {
-        // The whole number fits in a u64
-        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
-        let word = payload as u64 | marker;
-        out.copy_from_slice(&word.to_be_bytes()[8 - len..]);
-    } else if len <= 16 {
-        // The whole number fits in a u128
-        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
-        let word = payload | marker;
-        out.copy_from_slice(&word.to_be_bytes()[16 - len..]);
+        // The whole number fits in a u64: the tag goes above the payload,
+        // whose highest bits share its byte
+        let word = payload as u64 | (TAGS[row - 1] as u64) << (8 * (len - 1));
+        write_short(word, out);
+    } else if len == 9 {
+        out[0] = TAGS[row - 1] | (payload >> 64) as u8;
+        out[1..].copy_from_slice(&(payload as u64).to_be_bytes());
     } else {
-        // Only the last 16 bytes fit in a u128. The ones before are only the
-        // marker: the payload is never above u128::MAX
-        let (high, low) = out.split_at_mut(len - 16);
-        let (high_marker, low_marker) = LONG_MARKERS[len - 17];
-        high.copy_from_slice(&high_marker[..len - 16]);
-        low.copy_from_slice(&(payload | low_marker).to_be_bytes());
+        // The payload is below 2^128: its bit in the first byte is always 0
+        out[0] = TAGS[row - 1];
+        out[1..].copy_from_slice(&payload.to_be_bytes());
     }
     Ok(len)
+}
+
+/// Writes the last `out.len()` bytes of `word`, in `out`.
+///
+/// To avoid calling `memcpy` we have to know the size of the buffer ahead
+/// of time but since `out` has a variable size we're going to call memcpy
+/// with a fixed size of either 2 or 4 bytes.
+/// This means our copy is going to have overlap:
+/// ```text
+/// out[..4]     <- bytes[..4]  T a b c
+/// out[len-4..] <- bytes[1..5]   a b c d
+/// ```
+///
+/// But in the end it's still faster than a function call to `memcpy`.
+#[inline(always)]
+fn write_short(word: u64, out: &mut [u8]) {
+    let len = out.len();
+    // The bytes to write, at the start of the array
+    let bytes = (word << (8 * (8 - len))).to_be_bytes();
+    if len >= 4 {
+        out[..4].copy_from_slice(&bytes[..4]);
+        out[len - 4..].copy_from_slice(&bytes[len - 4..len]);
+    } else {
+        out[..2].copy_from_slice(&bytes[..2]);
+        out[len - 2..].copy_from_slice(&bytes[len - 2..len]);
+    }
 }
 
 /// Appends `n` at the end of `out`, on as few bytes as possible, and
@@ -240,53 +309,40 @@ pub fn encode_into<T: Unsigned>(n: T, out: &mut [u8]) -> Result<usize, BufferToo
 /// let mut key = b"user".to_vec();
 /// assert_eq!(bovin::encode_extend_vec(42_u64, &mut key), 1);
 /// assert_eq!(bovin::encode_extend_vec(300_u64, &mut key), 2);
-/// assert_eq!(key, [b'u', b's', b'e', b'r', 42, 0x80, 0xAC]);
+/// assert_eq!(key, [b'u', b's', b'e', b'r', 42, 0xE0, 0x4C]);
 /// ```
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn encode_extend_vec<T: Unsigned>(n: T, out: &mut alloc::vec::Vec<u8>) -> usize {
+    let n = n.to_u128();
     // Fast path if it fits on a single byte: it's written as itself
-    if n.bit_width() <= 7 {
-        out.push(n.to_u128() as u8);
+    if n < OFFSETS[1] {
+        out.push(n as u8);
         return 1;
     }
 
     // Same as `encode_into`, but the bytes are appended straight from the word
-    let len = encoded_len(n);
-    let payload = (n - T::OFFSETS[len]).to_u128();
-
+    let row = row_of(n);
+    let len = LENS[row];
+    let payload = n - OFFSETS[row];
     if len <= 8 {
-        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
-        let word = payload as u64 | marker;
+        let word = payload as u64 | (TAGS[row - 1] as u64) << (8 * (len - 1));
         out.extend_from_slice(&word.to_be_bytes()[8 - len..]);
-    } else if len <= 16 {
-        let marker = ((1 << (len - 1)) - 1) << (7 * len + 1);
-        let word = payload | marker;
-        out.extend_from_slice(&word.to_be_bytes()[16 - len..]);
+    } else if len == 9 {
+        out.push(TAGS[row - 1] | (payload >> 64) as u8);
+        out.extend_from_slice(&(payload as u64).to_be_bytes());
     } else {
-        let (high_marker, low_marker) = LONG_MARKERS[len - 17];
-        out.extend_from_slice(&high_marker[..len - 16]);
-        out.extend_from_slice(&(payload | low_marker).to_be_bytes());
+        out.push(TAGS[row - 1]);
+        out.extend_from_slice(&payload.to_be_bytes());
     }
     len
 }
 
-/// The marker of the numbers written on 17, 18 and 19 bytes: their first
-/// `len - 16` bytes, and its end in their last 16 bytes.
-const LONG_MARKERS: [([u8; 3], u128); 3] = [
-    // 16 ones then a zero: the second byte is all ones
-    ([0xFF, 0, 0], 0xFF << 120),
-    // 17 ones then a zero: the third byte starts with a one
-    ([0xFF, 0xFF, 0], 1 << 127),
-    // 18 ones then a zero: all in the first 3 bytes
-    ([0xFF, 0xFF, 0b1100_0000], 0),
-];
-
 /// Reads the number at the start of `bytes`, and returns it with the
-/// number of bytes it took. What follows it is left untouched.
+/// number of bytes we've read.
 ///
 /// ```
-/// let bytes = &[0x80, 0xAC, 0xFF];
+/// let bytes = &[0xE0, 0x4C, 0xFF];
 /// let (number, read) = bovin::decode::<u64>(bytes).unwrap();
 /// let rem = &bytes[read..];
 ///
@@ -296,135 +352,125 @@ const LONG_MARKERS: [([u8; 3], u128); 3] = [
 ///
 /// use bovin::DecodeError;
 /// // 300 doesn't fit in a u8
-/// assert_eq!(bovin::decode::<u8>(&[0x80, 0xAC]), Err(DecodeError::Overflow));
+/// assert_eq!(bovin::decode::<u8>(&[0xE0, 0x4C]), Err(DecodeError::Overflow));
 /// ```
 #[inline]
 pub fn decode<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
     let Some(&first) = bytes.first() else {
         return Err(DecodeError::IncompleteMarker);
     };
-    // Fast path if it fits on a single byte
-    if first < 0b1000_0000 {
-        return Ok((T::from(first), 1));
-    }
 
-    // If the marker is less than 8 bytes, the number will fits on a u64,
-    // we'll read all its bytes at once and mask the marker out in one go
-    if first != 0xFF {
-        let len = first.leading_ones() as usize + 1;
-        if len > T::MAX_LEN {
-            return Err(DecodeError::Overflow);
-        }
-        let word = read_be::<u64, 8>(bytes, len, u64::from_be_bytes)?;
-        let payload = word & ((1 << (7 * len)) - 1);
-        // Both the payload and the offset are below 2^56, so their sum can't
-        // overflow a u64
-        let n = payload + <u64 as Unsigned>::OFFSETS[len];
-        return T::from_u64(n)
-            .map(|n| (n, len))
-            .ok_or(DecodeError::Overflow);
+    // The length says where the next number starts. One arm per row, each
+    // with its length as a constant, picked by a single jump.
+    // Using a lookup table stops the cpu for predicting the branches.
+    match first {
+        // Fast path if the value fits on single byte
+        0..0xE0 => Ok((T::from(first), 1)),
+        0xE0..0xE8 => decode_short::<T, 1>(bytes),
+        0xE8..0xF0 => decode_short::<T, 2>(bytes),
+        0xF0..0xF8 => decode_short::<T, 3>(bytes),
+        0xF8..0xFA => decode_short::<T, 4>(bytes),
+        0xFA..0xFC => decode_short::<T, 5>(bytes),
+        0xFC..0xFE => decode_9(first, bytes),
+        0xFE => decode_17(bytes),
+        // The last bit is not used currently and must be set to 0
+        0xFF => Err(DecodeError::Overflow),
     }
-
-    // Between 9 and 16 bytes the marker ends in the second byte, and the number
-    // fits in a u128
-    if T::MAX_LEN > 8
-        && let Some(&second) = bytes.get(1)
-        && second != 0xFF
-    {
-        let len = 9 + second.leading_ones() as usize;
-        if len > T::MAX_LEN {
-            return Err(DecodeError::Overflow);
-        }
-        let word = read_be::<u128, 16>(bytes, len, u128::from_be_bytes)?;
-        let payload = word & ((1 << (7 * len)) - 1);
-        let n = payload + OFFSETS[len];
-        return T::from_u128(n)
-            .map(|n| (n, len))
-            .ok_or(DecodeError::Overflow);
-    }
-
-    // On 17 to 19 bytes, only for u128s, the marker ends in the third byte.
-    // The number doesn't fit in a u128 with its marker, but its last 16 bytes do
-    if T::MAX_LEN > 16
-        && let &[_, 0xFF, third, ..] = bytes
-    {
-        let len = 17 + third.leading_ones() as usize;
-        if len > T::MAX_LEN {
-            return Err(DecodeError::Overflow);
-        }
-        let Some(number) = bytes.get(..len) else {
-            return Err(DecodeError::MissingBytes {
-                expected: len,
-                remaining: bytes.len(),
-            });
-        };
-        let (high, low) = number.split_at(len - 16);
-        // The bytes before the last 16 are only the marker, except on 19
-        // bytes where the 5 highest bits of the payload must be padding bits set to 0
-        if len == 19 && high[2] & 0b0001_1111 != 0 {
-            return Err(DecodeError::Overflow);
-        }
-        let word = u128::from_be_bytes(low.try_into().unwrap());
-        let payload = word & (u128::MAX >> (128 - (7 * len).min(128)));
-        return payload
-            .checked_add(OFFSETS[len])
-            .and_then(T::from_u128)
-            .map(|n| (n, len))
-            .ok_or(DecodeError::Overflow);
-    }
-
-    // If we didn't go in any of the previous if it means we're going to error out
-    Err(marker_error(bytes, T::MAX_LEN))
 }
 
-/// The first `len` bytes of `bytes` as a big-endian number of `N` bytes, for
-/// `len` in `2..=N`, or the error saying they're not all there.
+/// Reads a number of the row `ROW`, which fits in a `u64` with its tag
+#[inline(always)]
+fn decode_short<T: Unsigned, const ROW: usize>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
+    let len = const { LENS[ROW] };
+    if len > T::MAX_LEN {
+        return Err(DecodeError::Overflow);
+    }
+    let mask = const { (1_u64 << BITS[ROW]) - 1 };
+    let offset = const { OFFSETS[ROW] as u64 };
+    let word = read_be(bytes, len)?;
+    // The payload is below 2^57 and the offset below 2^42: no overflow
+    T::from_u64((word & mask) + offset)
+        .map(|n| (n, len))
+        .ok_or(DecodeError::Overflow)
+}
+
+/// Reads a number of the 9-byte row, whose first byte keeps one bit of the
+/// payload.
+#[inline(always)]
+fn decode_9<T: Unsigned>(first: u8, bytes: &[u8]) -> Result<(T, usize), DecodeError> {
+    if 9 > T::MAX_LEN {
+        return Err(DecodeError::Overflow);
+    }
+    let Some(number) = bytes.get(1..9) else {
+        return Err(missing_bytes(9, bytes));
+    };
+    let low = u64::from_be_bytes(number.try_into().unwrap());
+    if T::MAX_LEN == 9 {
+        // everything fits on a u64
+        let (n, carry) = low.overflowing_add(OFFSETS_64[6]);
+        if carry | (first & 1 != 0) {
+            return Err(DecodeError::Overflow);
+        }
+        return T::from_u64(n).map(|n| (n, 9)).ok_or(DecodeError::Overflow);
+    }
+    let n = ((first as u128 & 1) << 64 | low as u128) + OFFSETS[6];
+    T::from_u128(n).map(|n| (n, 9)).ok_or(DecodeError::Overflow)
+}
+
+/// Reads a number of the 17-byte row, whose first byte is `0xFE`.
+/// The payload is in the 16 bytes following it untouched.
+#[inline(always)]
+fn decode_17<T: Unsigned>(bytes: &[u8]) -> Result<(T, usize), DecodeError> {
+    if 17 > T::MAX_LEN {
+        return Err(DecodeError::Overflow);
+    }
+    let Some(number) = bytes.get(1..17) else {
+        return Err(missing_bytes(17, bytes));
+    };
+    u128::from_be_bytes(number.try_into().unwrap())
+        .checked_add(OFFSETS[7])
+        .and_then(T::from_u128)
+        .map(|n| (n, 17))
+        .ok_or(DecodeError::Overflow)
+}
+
+/// Read the first bytes in a `u64`.
+/// Read exactly `len` bytes for `len` in `2..=8`.
 #[inline]
-fn read_be<W, const N: usize>(
-    bytes: &[u8],
-    len: usize,
-    from_be_bytes: fn([u8; N]) -> W,
-) -> Result<W, DecodeError>
-where
-    W: core::ops::Shr<usize, Output = W>,
-{
-    // Usually there's at least `N` bytes left: one load, then drop the bytes
-    // after the number
-    if let Some(chunk) = bytes.first_chunk::<N>() {
-        return Ok(from_be_bytes(*chunk) >> (8 * (N - len)));
+fn read_be(bytes: &[u8], len: usize) -> Result<u64, DecodeError> {
+    // If the buffer contains 8 or more bytes we can load it all at once
+    // and then filter out the excess. That's a faster path when the buffer
+    // is long enough.
+    if let Some(chunk) = bytes.first_chunk::<8>() {
+        return Ok(u64::from_be_bytes(*chunk) >> (8 * (8 - len)));
     }
     let Some(number) = bytes.get(..len) else {
-        return Err(DecodeError::MissingBytes {
-            expected: len,
-            remaining: bytes.len(),
-        });
+        return Err(missing_bytes(len, bytes));
     };
-    let mut be = [0; N];
-    be[N - len..].copy_from_slice(number);
-    Ok(from_be_bytes(be))
+    let mut be = [0; 8];
+    be[8 - len..].copy_from_slice(number);
+    Ok(u64::from_be_bytes(be))
 }
 
-/// The error of an encoding that starts with `0xFF` and that [`decode`]
-/// couldn't read: its marker is either too long for `T`, or cut before its
-/// end.
-#[inline(never)]
-fn marker_error(bytes: &[u8], max_len: usize) -> DecodeError {
-    let ones = 8 * bytes.iter().take_while(|&&byte| byte == 0xFF).count();
-    if ones >= max_len {
-        DecodeError::Overflow
-    } else {
-        DecodeError::IncompleteMarker
+/// Create the missing byte error when the tag told us we could read X bytes
+/// but the slice doesn't contains that many bytes.
+#[cold]
+#[inline]
+fn missing_bytes(expected: usize, bytes: &[u8]) -> DecodeError {
+    DecodeError::MissingBytes {
+        expected,
+        remaining: bytes.len(),
     }
 }
 
 /// Why a number couldn't be decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
-    /// The bytes ended before we colud read the full marker.
+    /// There were no bytes to read.
     IncompleteMarker,
     /// The encoding announces `expected` bytes, only `remaining` are left.
     MissingBytes {
-        /// The length of the number, as its marker says.
+        /// The length of the number, as its first byte says.
         expected: usize,
         /// The bytes there were to read.
         remaining: usize,
@@ -436,9 +482,7 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DecodeError::IncompleteMarker => {
-                f.write_str("the bytes ended before we could read the full marker")
-            }
+            DecodeError::IncompleteMarker => f.write_str("there were no bytes to read"),
             DecodeError::MissingBytes {
                 expected,
                 remaining,
@@ -482,7 +526,10 @@ mod test {
 
     use arbtest::arbitrary::{Arbitrary, Unstructured};
 
-    use super::{BufferTooSmall, DecodeError, MAX_LEN, OFFSETS, Unsigned, decode, encode_into};
+    use super::{
+        decode, encode_into, BufferTooSmall, DecodeError, Unsigned, BITS, LAST_VALUE_BEFORE_TAG,
+        LENS, MAX_LEN, OFFSETS, ROWS, TAGS,
+    };
 
     fn encoded<T: Unsigned>(n: T) -> Vec<u8> {
         let mut buf = [0; MAX_LEN];
@@ -511,105 +558,123 @@ mod test {
         format!("{ty:>4}  {}  →  {:?}", bin(input), decode::<T>(input))
     }
 
+    /// The last number of the row `row`.
+    fn last_of_row(row: usize) -> u128 {
+        OFFSETS.get(row + 1).map_or(u128::MAX, |next| next - 1)
+    }
+
+    /// The first and last number of every row that a `T` reaches, the last
+    /// one cut at `T::MAX`.
+    fn first_and_last<T>() -> Vec<T>
+    where
+        T: Unsigned + TryFrom<u128>,
+    {
+        let max = u128::MAX >> (128 - 8 * size_of::<T>());
+        (0..ROWS)
+            .filter(|&row| OFFSETS[row] <= max)
+            .flat_map(|row| [OFFSETS[row], last_of_row(row).min(max)])
+            .map(|n| T::try_from(n).ok().unwrap())
+            .collect()
+    }
+
     #[test]
     fn exact_encoding() {
         insta::assert_snapshot!(encodings([
             0,
-            127,
-            128,
+            42,
+            223,
+            224,
             300,
-            16383,
-            16511,
-            16512,
-            2_113_663,
+            605,
+            2_271,
+            2_272,
+            300_000,
+            u32::MAX as u128,
             u64::MAX as u128,
             u128::MAX,
         ]), @"
                                               0  00000000
-                                            127  01111111
-                                            128  10000000 00000000
-                                            300  10000000 10101100
-                                          16383  10111111 01111111
-                                          16511  10111111 11111111
-                                          16512  11000000 00000000 00000000
-                                        2113663  11011111 11111111 11111111
-                           18446744073709551615  11111111 10000000 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111111
-        340282366920938463463374607431768211455  11111111 11111111 11000000 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111111
+                                             42  00101010
+                                            223  11011111
+                                            224  11100000 00000000
+                                            300  11100000 01001100
+                                            605  11100001 01111101
+                                           2271  11100111 11111111
+                                           2272  11101000 00000000 00000000
+                                         300000  11101100 10001011 00000000
+                                     4294967295  11110000 11111111 11110111 11110111 00011111
+                           18446744073709551615  11111100 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00011111
+        340282366920938463463374607431768211455  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111101 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00011111
         ");
     }
 
     #[test]
-    fn first_and_last_number_of_each_length() {
-        let numbers = (1..=MAX_LEN).flat_map(|len| {
-            let last = OFFSETS.get(len + 1).map_or(u128::MAX, |next| next - 1);
-            [OFFSETS[len], last]
-        });
+    fn first_and_last_number_of_each_row() {
+        let numbers = (0..ROWS).flat_map(|row| [OFFSETS[row], last_of_row(row)]);
         insta::assert_snapshot!(encodings(numbers), @"
                                               0  00000000
-                                            127  01111111
-                                            128  10000000 00000000
-                                          16511  10111111 11111111
-                                          16512  11000000 00000000 00000000
-                                        2113663  11011111 11111111 11111111
-                                        2113664  11100000 00000000 00000000 00000000
-                                      270549119  11101111 11111111 11111111 11111111
-                                      270549120  11110000 00000000 00000000 00000000 00000000
-                                    34630287487  11110111 11111111 11111111 11111111 11111111
-                                    34630287488  11111000 00000000 00000000 00000000 00000000 00000000
-                                  4432676798591  11111011 11111111 11111111 11111111 11111111 11111111
-                                  4432676798592  11111100 00000000 00000000 00000000 00000000 00000000 00000000
-                                567382630219903  11111101 11111111 11111111 11111111 11111111 11111111 11111111
-                                567382630219904  11111110 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                              72624976668147839  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                              72624976668147840  11111111 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                            9295997013522923647  11111111 01111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                            9295997013522923648  11111111 10000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                         1189887617730934227071  11111111 10111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                         1189887617730934227072  11111111 11000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                       152305615069559581065343  11111111 11011111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                       152305615069559581065344  11111111 11100000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                     19495118728903626376364159  11111111 11101111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                     19495118728903626376364160  11111111 11110000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                   2495375197299664176174612607  11111111 11110111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                   2495375197299664176174612608  11111111 11111000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-                 319408025254357014550350413951  11111111 11111011 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-                 319408025254357014550350413952  11111111 11111100 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-               40884227232557697862444852985983  11111111 11111101 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-               40884227232557697862444852985984  11111111 11111110 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-             5233181085767385326392941182206079  11111111 11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-             5233181085767385326392941182206080  11111111 11111111 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-           669847178978225321778296471322378367  11111111 11111111 01111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-           669847178978225321778296471322378368  11111111 11111111 10000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-         85740438909212841187621948329264431231  11111111 11111111 10111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
-         85740438909212841187621948329264431232  11111111 11111111 11000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
-        340282366920938463463374607431768211455  11111111 11111111 11000000 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111111
+                                            223  11011111
+                                            224  11100000 00000000
+                                           2271  11100111 11111111
+                                           2272  11101000 00000000 00000000
+                                         526559  11101111 11111111 11111111
+                                         526560  11110000 00000000 00000000 00000000 00000000
+                                    34360264927  11110111 11111111 11111111 11111111 11111111
+                                    34360264928  11111000 00000000 00000000 00000000 00000000 00000000
+                                  2233383520479  11111001 11111111 11111111 11111111 11111111 11111111
+                                  2233383520480  11111010 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+                             144117421459376351  11111011 11111111 11111111 11111111 11111111 11111111 11111111 11111111
+                             144117421459376352  11111100 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+                           37037605568878479583  11111101 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111
+                           37037605568878479584  11111110 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+        340282366920938463463374607431768211455  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111101 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00011111
         ");
+    }
+
+    #[test]
+    fn the_rows() {
+        // Each row starts right after the previous one, its tag is followed by
+        // its payload bits, and its tag's free bits end where the next tag starts
+        assert_eq!(LENS, [1, 2, 3, 5, 6, 8, 9, 17]);
+        assert_eq!(BITS[1..], [11, 19, 35, 41, 57, 65, 129]);
+        for row in 1..ROWS {
+            assert_eq!(OFFSETS[row], last_of_row(row - 1) + 1, "{row}");
+            assert_eq!(encoded(OFFSETS[row])[0], TAGS[row - 1], "{row}");
+            let tag_bits = BITS[row] - 8 * (LENS[row] as u32 - 1);
+            let next = TAGS.get(row).map_or(0x100, |&tag| tag as u32);
+            assert_eq!(TAGS[row - 1] as u32 + (1 << tag_bits), next, "{row}");
+        }
+        // The last row holds u128::MAX, with room to spare
+        assert!(last_of_row(ROWS - 2) < u128::MAX);
+        assert_eq!(super::encoded_len(u128::MAX), MAX_LEN);
     }
 
     #[test]
     fn there_are_no_holes() {
-        // Every number up to the 4-byte ones: within a length, each encoding is the
-        // previous one plus one; a new length starts on its marker followed by zeros.
+        // Every number of the first 3 rows: within a row, each encoding is the
+        // previous one plus one; a new row starts on its tag followed by zeros
         let as_int = |bytes: &[u8]| bytes.iter().fold(0_u64, |n, &b| (n << 8) | b as u64);
         let mut prev = encoded(0_u64);
-        // counts[len]: the numbers written on len bytes, 0 is on 1 byte
-        let mut counts = [0_u64, 1, 0, 0];
-        for n in 1..OFFSETS[4] as u64 {
+        // counts[row]: the numbers written in the row, 0 is in the first one
+        let mut counts = [1_u64, 0, 0];
+        let mut row = 0;
+        for n in 1..OFFSETS[3] as u64 {
             let bytes = encoded(n);
             if bytes.len() == prev.len() {
                 assert_eq!(as_int(&bytes), as_int(&prev) + 1, "{n}");
             } else {
-                assert_eq!(bytes.len(), prev.len() + 1, "{n}");
+                row += 1;
+                assert_eq!(bytes.len(), LENS[row], "{n}");
+                assert_eq!(bytes[0], TAGS[row - 1], "{n}");
                 assert!(bytes[1..].iter().all(|&b| b == 0), "{n}");
-                assert_eq!(bytes[0].leading_ones() as usize, bytes.len() - 1, "{n}");
-                assert_eq!(bytes[0].count_ones() as usize, bytes.len() - 1, "{n}");
             }
-            counts[bytes.len()] += 1;
+            counts[row] += 1;
             assert_eq!(decode::<u64>(&bytes), Ok((n, bytes.len())));
             prev = bytes;
         }
-        // Each length uses all its 2^(7 × len) payloads
-        assert_eq!(counts, [0, 1 << 7, 1 << 14, 1 << 21]);
+        // The first row holds every byte below the first tag, the others use
+        // all their payloads
+        assert_eq!(counts, [LAST_VALUE_BEFORE_TAG as u64, 1 << 11, 1 << 19]);
     }
 
     #[test]
@@ -621,14 +686,14 @@ mod test {
         assert_eq!(encoded(u128::MAX).len(), u128::MAX_LEN);
         assert_eq!(
             [u8::MAX_LEN, u16::MAX_LEN, u32::MAX_LEN, u64::MAX_LEN],
-            [2, 3, 5, 10]
+            [2, 3, 5, 9]
         );
         assert_eq!(u128::MAX_LEN, super::MAX_LEN);
-        assert_eq!(super::MAX_LEN, 19);
+        assert_eq!(super::MAX_LEN, 17);
 
         assert_eq!(encoded(usize::MAX).len(), usize::MAX_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(usize::MAX_LEN, 10);
+        assert_eq!(usize::MAX_LEN, 9);
         #[cfg(target_pointer_width = "32")]
         assert_eq!(usize::MAX_LEN, 5);
     }
@@ -685,7 +750,7 @@ mod test {
     #[test]
     fn every_boundary_round_trips() {
         for &offset in &OFFSETS[1..] {
-            for n in [offset.saturating_sub(1), offset] {
+            for n in [offset - 1, offset, offset + 1] {
                 let bytes = encoded(n);
                 assert_eq!(decode::<u128>(&bytes), Ok((n, bytes.len())), "{n}");
             }
@@ -705,32 +770,30 @@ mod test {
         }
     }
 
-    fn offsets_and_lengths<T>()
+    fn rows_and_lengths<T>()
     where
-        T: Unsigned + core::fmt::Debug + TryInto<u128> + TryFrom<u128>,
+        T: Unsigned + core::fmt::Debug + TryFrom<u128>,
     {
-        let from = |n: u128| T::try_from(n).ok().unwrap();
-        assert_eq!(T::OFFSETS.len(), T::MAX_LEN + 1);
-        for (len, &offset) in T::OFFSETS.iter().enumerate().skip(1) {
-            assert_eq!(offset.try_into().ok(), Some(OFFSETS[len]), "{offset:?}");
-            assert_eq!(super::encoded_len(offset), len, "{offset:?}");
-            if len > 1 {
-                let before = from(OFFSETS[len] - 1);
-                assert_eq!(super::encoded_len(before), len - 1, "{before:?}");
+        let max = u128::MAX >> (128 - 8 * size_of::<T>());
+        for row in 1..ROWS {
+            if let Ok(first) = T::try_from(OFFSETS[row]) {
+                assert_eq!(super::encoded_len(first), LENS[row], "{first:?}");
+                let before = T::try_from(OFFSETS[row] - 1).ok().unwrap();
+                assert_eq!(super::encoded_len(before), LENS[row - 1], "{before:?}");
             }
         }
-        let max = from(u128::MAX >> (128 - 8 * size_of::<T>()));
+        let max = T::try_from(max).ok().unwrap();
         assert_eq!(super::encoded_len(max), T::MAX_LEN);
     }
 
     #[test]
-    fn every_type_has_its_offsets() {
-        offsets_and_lengths::<u8>();
-        offsets_and_lengths::<u16>();
-        offsets_and_lengths::<u32>();
-        offsets_and_lengths::<u64>();
-        offsets_and_lengths::<u128>();
-        offsets_and_lengths::<usize>();
+    fn every_type_has_its_lengths() {
+        rows_and_lengths::<u8>();
+        rows_and_lengths::<u16>();
+        rows_and_lengths::<u32>();
+        rows_and_lengths::<u64>();
+        rows_and_lengths::<u128>();
+        rows_and_lengths::<usize>();
     }
 
     #[test]
@@ -770,97 +833,79 @@ mod test {
             decoded::<u128>(&bytes),
         ];
         insta::assert_snapshot!(lines.join("\n"), @"
-          u8  10000000 10101100  →  Err(Overflow)
-         u16  10000000 10101100  →  Ok((300, 2))
-         u32  10000000 10101100  →  Ok((300, 2))
-        u128  10000000 10101100  →  Ok((300, 2))
+          u8  11100000 01001100  →  Err(Overflow)
+         u16  11100000 01001100  →  Ok((300, 2))
+         u32  11100000 01001100  →  Ok((300, 2))
+        u128  11100000 01001100  →  Ok((300, 2))
         ");
     }
 
     #[test]
     fn refuses_numbers_that_dont_fit() {
-        let after_u64_max = [
-            0b11111111, 0b10000000, 0b01111110, 0b11111101, 0b11111011, 0b11110111, 0b11101111,
-            0b11011111, 0b10111111, 0b10000000,
-        ];
+        let after_u64_max = encoded(u64::MAX as u128 + 1);
+        let mut after_u128_max = encoded(u128::MAX);
+        *after_u128_max.last_mut().unwrap() += 1;
+        let mut tag_bit_above_u128 = std::vec![0b1111_1111];
+        tag_bit_above_u128.extend([0; 16]);
         let lines = [
+            "256 takes 2 bytes, like u8::MAX, but doesn't fit in a u8".into(),
+            decoded::<u8>(&encoded(256_u16)),
             "65 536 takes 3 bytes, like u16::MAX, but doesn't fit in a u16".into(),
             decoded::<u16>(&encoded(65536_u32)),
             "More bytes than a u16 ever takes".into(),
             decoded::<u16>(&encoded(u32::MAX)),
-            "Payloads longer than the type, whose extra bytes aren't zeros".into(),
-            decoded::<u8>(&[0b10111111, 0b11111111]),
-            decoded::<u16>(&[0b11011111, 0b11111111, 0b11111111]),
-            decoded::<u64>(&[
-                0b11111111, 0b10111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
-                0b11111111, 0b11111111, 0b11111111,
-            ]),
-            "The payloads right after u64::MAX and u128::MAX".into(),
+            "The payload right after u64::MAX, and the next ones with the bit of the tag set"
+                .into(),
             decoded::<u64>(&after_u64_max),
             decoded::<u128>(&after_u64_max),
-            decoded::<u128>(&[
-                0b11111111, 0b11111111, 0b11000000, 0b10111111, 0b01111110, 0b11111101, 0b11111011,
-                0b11110111, 0b11101111, 0b11011111, 0b10111111, 0b01111110, 0b11111101, 0b11111011,
-                0b11110111, 0b11101111, 0b11011111, 0b10111111, 0b10000000,
-            ]),
-            "The biggest 19-byte payload".into(),
-            decoded::<u128>(&[
-                0b11111111, 0b11111111, 0b11011111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
-                0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
-                0b11111111, 0b11111111, 0b11111111, 0b11111111, 0b11111111,
-            ]),
-            "A 19-byte payload whose only bit set is above the 128 bits of a u128".into(),
-            decoded::<u128>(&[
-                0b11111111, 0b11111111, 0b11000001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]),
-            "A marker announcing more bytes than a u128 ever takes".into(),
-            decoded::<u128>(&[0xFF; 20]),
-            "A whole number whose marker alone is longer than the type".into(),
-            decoded::<u32>(&encoded(u64::MAX)),
+            decoded::<u64>(&[0b1111_1101, 0, 0, 0, 0, 0, 0, 0, 0]),
+            decoded::<u128>(&[0b1111_1101, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "The payload right after u128::MAX".into(),
+            decoded::<u128>(&after_u128_max),
+            "A 17-byte payload whose only bit set is above the 128 bits of a u128".into(),
+            decoded::<u128>(&tag_bit_above_u128),
+            "A 17-byte number read as a u64".into(),
+            decoded::<u64>(&encoded(u128::MAX)),
         ];
         insta::assert_snapshot!(lines.join("\n"), @"
+        256 takes 2 bytes, like u8::MAX, but doesn't fit in a u8
+          u8  11100000 00100000  →  Err(Overflow)
         65 536 takes 3 bytes, like u16::MAX, but doesn't fit in a u16
-         u16  11000000 10111111 10000000  →  Err(Overflow)
+         u16  11101000 11110111 00100000  →  Err(Overflow)
         More bytes than a u16 ever takes
-         u16  11110000 11101111 11011111 10111111 01111111  →  Err(Overflow)
-        Payloads longer than the type, whose extra bytes aren't zeros
-          u8  10111111 11111111  →  Err(Overflow)
-         u16  11011111 11111111 11111111  →  Err(Overflow)
-         u64  11111111 10111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
-        The payloads right after u64::MAX and u128::MAX
-         u64  11111111 10000000 01111110 11111101 11111011 11110111 11101111 11011111 10111111 10000000  →  Err(Overflow)
-        u128  11111111 10000000 01111110 11111101 11111011 11110111 11101111 11011111 10111111 10000000  →  Ok((18446744073709551616, 10))
-        u128  11111111 11111111 11000000 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111110 11111101 11111011 11110111 11101111 11011111 10111111 10000000  →  Err(Overflow)
-        The biggest 19-byte payload
-        u128  11111111 11111111 11011111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
-        A 19-byte payload whose only bit set is above the 128 bits of a u128
-        u128  11111111 11111111 11000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000  →  Err(Overflow)
-        A marker announcing more bytes than a u128 ever takes
-        u128  11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111111  →  Err(Overflow)
-        A whole number whose marker alone is longer than the type
-         u32  11111111 10000000 01111110 11111101 11111011 11110111 11101111 11011111 10111111 01111111  →  Err(Overflow)
+         u16  11110000 11111111 11110111 11110111 00011111  →  Err(Overflow)
+        The payload right after u64::MAX, and the next ones with the bit of the tag set
+         u64  11111100 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00100000  →  Err(Overflow)
+        u128  11111100 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00100000  →  Ok((18446744073709551616, 9))
+         u64  11111101 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000  →  Err(Overflow)
+        u128  11111101 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000  →  Ok((18590861495168927968, 9))
+        The payload right after u128::MAX
+        u128  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111101 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00100000  →  Err(Overflow)
+        A 17-byte payload whose only bit set is above the 128 bits of a u128
+        u128  11111111 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000  →  Err(Overflow)
+        A 17-byte number read as a u64
+         u64  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111101 11111101 11111111 11111101 11110111 11111111 11110111 11110111 00011111  →  Err(Overflow)
         ");
     }
 
     #[test]
     fn truncated() {
         let lines = [
-            decoded::<u64>(&[0b11000000, 0b01000000]),
+            decoded::<u64>(&[0b1110_1000, 0b0100_0000]),
             decoded::<u64>(&[]),
-            // u64::MAX takes 10 bytes, its marker spans the first 2
+            // The first byte alone says the length
             decoded::<u64>(&encoded(u64::MAX)[..1]),
+            decoded::<u64>(&encoded(u64::MAX)[..8]),
             decoded::<u128>(&encoded(u128::MAX)[..1]),
-            decoded::<u128>(&encoded(u128::MAX)[..2]),
-            // Once the marker is complete, the length is known
-            decoded::<u128>(&encoded(u128::MAX)[..3]),
+            decoded::<u128>(&encoded(u128::MAX)[..16]),
         ];
         insta::assert_snapshot!(lines.join("\n"), @"
-         u64  11000000 01000000  →  Err(MissingBytes { expected: 3, remaining: 2 })
+         u64  11101000 01000000  →  Err(MissingBytes { expected: 3, remaining: 2 })
          u64    →  Err(IncompleteMarker)
-         u64  11111111  →  Err(IncompleteMarker)
-        u128  11111111  →  Err(IncompleteMarker)
-        u128  11111111 11111111  →  Err(IncompleteMarker)
-        u128  11111111 11111111 11000000  →  Err(MissingBytes { expected: 19, remaining: 3 })
+         u64  11111100  →  Err(MissingBytes { expected: 9, remaining: 1 })
+         u64  11111100 11111101 11111111 11111101 11110111 11111111 11110111 11110111  →  Err(MissingBytes { expected: 9, remaining: 8 })
+        u128  11111110  →  Err(MissingBytes { expected: 17, remaining: 1 })
+        u128  11111110 11111111 11111111 11111111 11111111 11111111 11111111 11111111 11111101 11111101 11111111 11111101 11110111 11111111 11110111 11110111  →  Err(MissingBytes { expected: 17, remaining: 16 })
         ");
     }
 
@@ -869,14 +914,14 @@ mod test {
         // Exactly the right size, and the bytes after the number are untouched
         let mut buf = [0xAA; 3];
         assert_eq!(encode_into(300_u16, &mut buf[..2]), Ok(2));
-        assert_eq!(buf, [0x80, 0xAC, 0xAA]);
+        assert_eq!(buf, [0xE0, 0x4C, 0xAA]);
 
         // Too small, nothing is written
         let mut buf = [0xAA; 2];
         assert_eq!(
             encode_into(u64::MAX, &mut buf),
             Err(BufferTooSmall {
-                needed: 10,
+                needed: 9,
                 available: 2
             })
         );
@@ -890,21 +935,13 @@ mod test {
         );
     }
 
-    /// Encodes the first and last number of every length of `T` in a buffer
+    /// Encodes the first and last number of every row of `T` in a buffer
     /// full of ones, and checks it gives the same bytes as in a clean one.
     fn ignores_what_is_in_the_buffer<T>()
     where
         T: Unsigned + core::fmt::Debug + TryFrom<u128>,
     {
-        let from = |n: u128| T::try_from(n).ok().unwrap();
-        let numbers = (1..=T::MAX_LEN).flat_map(|len| {
-            let last = match T::OFFSETS.get(len + 1) {
-                Some(&next) => next - from(1),
-                None => from(u128::MAX >> (128 - 8 * size_of::<T>())),
-            };
-            [T::OFFSETS[len], last]
-        });
-        for n in numbers {
+        for n in first_and_last::<T>() {
             let (mut clean, mut dirty) = ([0; MAX_LEN], [0xFF; MAX_LEN]);
             let len = encode_into(n, &mut clean).unwrap();
             assert_eq!(encode_into(n, &mut dirty), Ok(len), "{n:?}");
@@ -915,8 +952,6 @@ mod test {
 
     #[test]
     fn encode_into_ignores_what_is_in_the_buffer() {
-        // Mostly matters when the number takes more bytes than its type:
-        // the bytes before the type's ones are only touched by the marker
         ignores_what_is_in_the_buffer::<u8>();
         ignores_what_is_in_the_buffer::<u16>();
         ignores_what_is_in_the_buffer::<u32>();
@@ -925,29 +960,24 @@ mod test {
         ignores_what_is_in_the_buffer::<usize>();
     }
 
-    /// Appends the first and last number of every length of `T` after some
+    #[cfg(feature = "alloc")]
+    /// Appends the first and last number of every row of `T` after some
     /// bytes, and checks it gives the same bytes as `encode_into`.
     fn extend_matches_encode_into<T>()
     where
         T: Unsigned + core::fmt::Debug + TryFrom<u128>,
     {
-        let from = |n: u128| T::try_from(n).ok().unwrap();
-        let numbers = (1..=T::MAX_LEN).flat_map(|len| {
-            let last = match T::OFFSETS.get(len + 1) {
-                Some(&next) => next - from(1),
-                None => from(u128::MAX >> (128 - 8 * size_of::<T>())),
-            };
-            [T::OFFSETS[len], last]
-        });
-        for n in numbers {
+        for n in first_and_last::<T>() {
             let mut out = std::vec![0xAA; 3];
             let len = super::encode_extend_vec(n, &mut out);
             assert_eq!(out[..3], [0xAA; 3], "{n:?}");
             assert_eq!(out[3..], encoded(n), "{n:?}");
             assert_eq!(len, out.len() - 3, "{n:?}");
+            assert_eq!(super::encode_to_vec(n), encoded(n), "{n:?}");
         }
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn encode_extend_matches_encode_into() {
         extend_matches_encode_into::<u8>();

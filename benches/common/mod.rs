@@ -2,14 +2,25 @@
 
 #![allow(dead_code)]
 
-use rand::{rngs::StdRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 /// The lengths a `u64` takes, in bytes.
-pub const U64_LENS: [usize; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+pub const U64_LENS: [usize; 7] = [1, 2, 3, 5, 6, 8, 9];
 
 /// The first number written on `len` bytes.
 pub fn first_of_len(len: usize) -> u64 {
-    (1..len).map(|k| 1_u64 << (7 * k)).sum()
+    // The length only grows with the number: search the first one that long
+    let (mut low, mut high) = (0, u64::MAX);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if bovin::encoded_len(mid) >= len {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    assert_eq!(bovin::encoded_len(low), len, "no u64 takes {len} bytes");
+    low
 }
 
 /// How many numbers a batch holds.
@@ -18,7 +29,7 @@ pub const BATCH: usize = 4096;
 /// - `micro`: below 50, on 1 byte for both, like flags, enums and small
 ///   counts.
 /// - `tiny`: up to 247, on 1 byte for bijou and 1 or 2 bytes for bovin.
-/// - `small`: below 16 512, on 1 or 2 bytes, like most ids and counters.
+/// - `small`: below 16 512, on 1 to 3 bytes, like most ids and counters.
 /// - `mixed`: as many numbers of each bit length, so every encoded length.
 /// - `uniform`: uniform over the whole type, so mostly the longest lengths.
 pub const DISTS: [&str; 5] = ["micro", "tiny", "small", "mixed", "uniform"];

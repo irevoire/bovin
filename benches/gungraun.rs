@@ -31,13 +31,10 @@ fn bytes_of_len(len: usize) -> Vec<u8> {
 #[bench::bytes_1(args = (1), setup = number_of_len)]
 #[bench::bytes_2(args = (2), setup = number_of_len)]
 #[bench::bytes_3(args = (3), setup = number_of_len)]
-#[bench::bytes_4(args = (4), setup = number_of_len)]
 #[bench::bytes_5(args = (5), setup = number_of_len)]
 #[bench::bytes_6(args = (6), setup = number_of_len)]
-#[bench::bytes_7(args = (7), setup = number_of_len)]
 #[bench::bytes_8(args = (8), setup = number_of_len)]
 #[bench::bytes_9(args = (9), setup = number_of_len)]
-#[bench::bytes_10(args = (10), setup = number_of_len)]
 fn encode_into((n, mut buf): (u64, [u8; bovin::MAX_LEN])) -> usize {
     black_box(bovin::encode_into(black_box(n), black_box(&mut buf)).unwrap())
 }
@@ -46,13 +43,10 @@ fn encode_into((n, mut buf): (u64, [u8; bovin::MAX_LEN])) -> usize {
 #[bench::bytes_1(args = (1), setup = bytes_of_len)]
 #[bench::bytes_2(args = (2), setup = bytes_of_len)]
 #[bench::bytes_3(args = (3), setup = bytes_of_len)]
-#[bench::bytes_4(args = (4), setup = bytes_of_len)]
 #[bench::bytes_5(args = (5), setup = bytes_of_len)]
 #[bench::bytes_6(args = (6), setup = bytes_of_len)]
-#[bench::bytes_7(args = (7), setup = bytes_of_len)]
 #[bench::bytes_8(args = (8), setup = bytes_of_len)]
 #[bench::bytes_9(args = (9), setup = bytes_of_len)]
-#[bench::bytes_10(args = (10), setup = bytes_of_len)]
 fn decode(bytes: Vec<u8>) -> (u64, usize) {
     black_box(bovin::decode::<u64>(black_box(&bytes)).unwrap())
 }
@@ -61,13 +55,10 @@ fn decode(bytes: Vec<u8>) -> (u64, usize) {
 #[bench::bytes_1(args = (1), setup = first_of_len)]
 #[bench::bytes_2(args = (2), setup = first_of_len)]
 #[bench::bytes_3(args = (3), setup = first_of_len)]
-#[bench::bytes_4(args = (4), setup = first_of_len)]
 #[bench::bytes_5(args = (5), setup = first_of_len)]
 #[bench::bytes_6(args = (6), setup = first_of_len)]
-#[bench::bytes_7(args = (7), setup = first_of_len)]
 #[bench::bytes_8(args = (8), setup = first_of_len)]
 #[bench::bytes_9(args = (9), setup = first_of_len)]
-#[bench::bytes_10(args = (10), setup = first_of_len)]
 fn encoded_len(n: u64) -> usize {
     black_box(bovin::encoded_len(black_box(n)))
 }
