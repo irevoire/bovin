@@ -739,6 +739,75 @@ mod test {
         arbtest::arbtest(check::<usize>);
     }
 
+    /// Decodes arbitrary bytes as a `T`: it must never panic, and whatever it
+    /// returns must agree with the bytes and with what a `u128` reads.
+    fn decode_garbage<T>(bytes: &[u8])
+    where
+        T: Unsigned + core::fmt::Debug + TryFrom<u128>,
+    {
+        let wide = decode::<u128>(bytes);
+        match decode::<T>(bytes) {
+            Ok((n, len)) => {
+                // The only encoding of `n` is what we've read
+                assert!(len <= bytes.len(), "{bytes:?}");
+                assert_eq!(encoded(n), &bytes[..len], "{bytes:?}");
+                assert_eq!(wide, Ok((n.to_u128(), len)), "{bytes:?}");
+            }
+            Err(DecodeError::IncompleteMarker) => assert!(bytes.is_empty()),
+            Err(DecodeError::MissingBytes {
+                expected,
+                remaining,
+            }) => {
+                assert_eq!(remaining, bytes.len(), "{bytes:?}");
+                assert!(expected > remaining, "{bytes:?}");
+                assert!(LENS.contains(&expected), "{bytes:?}");
+                assert!(expected <= T::MAX_LEN, "{bytes:?}");
+                assert_eq!(
+                    wide,
+                    Err(DecodeError::MissingBytes {
+                        expected,
+                        remaining
+                    })
+                );
+            }
+            Err(DecodeError::Overflow) => {
+                // Either a number too big for `T`, or a length too big for
+                // `T`, which is refused before checking for missing bytes
+                if let Ok((n, _)) = wide {
+                    assert!(T::try_from(n).is_err(), "{bytes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoding_garbage_never_panics() {
+        arbtest::arbtest(|u| {
+            // Mostly tags, as anything below 0xE0 is a single byte number
+            let first = if u.ratio(3, 4)? {
+                u.int_in_range(0xE0..=0xFF)?
+            } else {
+                u.arbitrary()?
+            };
+            let len = u.int_in_range(0..=MAX_LEN + 2)?;
+            let mut bytes = Vec::with_capacity(len);
+            if len > 0 {
+                bytes.push(first);
+            }
+            while bytes.len() < len {
+                bytes.push(u.arbitrary()?);
+            }
+
+            decode_garbage::<u8>(&bytes);
+            decode_garbage::<u16>(&bytes);
+            decode_garbage::<u32>(&bytes);
+            decode_garbage::<u64>(&bytes);
+            decode_garbage::<u128>(&bytes);
+            decode_garbage::<usize>(&bytes);
+            Ok(())
+        });
+    }
+
     #[test]
     fn small_numbers_are_property_tested_too() {
         // Arbitrary integers are mostly big, make sure every length is covered
