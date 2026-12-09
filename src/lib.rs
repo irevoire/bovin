@@ -337,11 +337,18 @@ pub fn encode_extend_vec<T: Unsigned>(n: T, out: &mut alloc::vec::Vec<u8>) -> us
         out.extend_from_slice(&(word << (8 * (8 - len))).to_be_bytes());
         out.truncate(start + len);
     } else if len == 9 {
-        out.push(TAGS[row - 1] | (payload >> 64) as u8);
-        out.extend_from_slice(&(payload as u64).to_be_bytes());
+        // Doing a `push` + an `extend` is slower than using this stack
+        // fixed size array and a single extend at the end.
+        let mut bytes = [0; 9];
+        bytes[0] = TAGS[row - 1] | (payload >> 64) as u8;
+        // That's actually just a registry load since everything is const and small
+        bytes[1..].copy_from_slice(&(payload as u64).to_be_bytes());
+        out.extend_from_slice(&bytes);
     } else {
-        out.push(TAGS[row - 1]);
-        out.extend_from_slice(&payload.to_be_bytes());
+        let mut bytes = [0; 17];
+        bytes[0] = TAGS[row - 1];
+        bytes[1..].copy_from_slice(&payload.to_be_bytes());
+        out.extend_from_slice(&bytes);
     }
     len
 }
