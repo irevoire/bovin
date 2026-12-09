@@ -201,7 +201,9 @@ pub fn encoded_len<T: Unsigned>(n: T) -> usize {
 /// ```
 #[cfg(feature = "alloc")]
 pub fn encode_to_vec<T: Unsigned>(n: T) -> alloc::vec::Vec<u8> {
-    let mut buf = alloc::vec::Vec::with_capacity(encoded_len(n));
+    // Since `encode_extend_vec` writes _at least_ 8 bytes before
+    // truncating it we must starts with at least this capacity
+    let mut buf = alloc::vec::Vec::with_capacity(encoded_len(n).max(8));
     encode_extend_vec(n, &mut buf);
     buf
 }
@@ -327,7 +329,13 @@ pub fn encode_extend_vec<T: Unsigned>(n: T, out: &mut alloc::vec::Vec<u8>) -> us
     let payload = n - OFFSETS[row];
     if len <= 8 {
         let word = payload as u64 | (TAGS[row - 1] as u64) << (8 * (len - 1));
-        out.extend_from_slice(&word.to_be_bytes()[8 - len..]);
+        // Small trick to avoid the memcpy function call: we're going to
+        // copy a constant size array and then truncate it to the real size.
+        // Sometimes `out` may grow further than required but we don't really
+        // care, you're not using a Vec if you want no allocation.
+        let start = out.len();
+        out.extend_from_slice(&(word << (8 * (8 - len))).to_be_bytes());
+        out.truncate(start + len);
     } else if len == 9 {
         out.push(TAGS[row - 1] | (payload >> 64) as u8);
         out.extend_from_slice(&(payload as u64).to_be_bytes());

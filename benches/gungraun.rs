@@ -90,6 +90,19 @@ fn encode_all<T: Number>(numbers: &[T], out: &mut [u8]) -> usize {
     pos
 }
 
+/// A batch of numbers of the distribution `dist`, and an empty `Vec` with
+/// enough room for all of them: it never reallocates.
+fn to_extend<T: Number>(dist: &str) -> (Vec<T>, Vec<u8>) {
+    (numbers(dist), Vec::with_capacity(BATCH * bovin::MAX_LEN))
+}
+
+fn extend_all<T: Number>(numbers: &[T], out: &mut Vec<u8>) -> usize {
+    for &n in numbers {
+        bovin::encode_extend_vec(n, out);
+    }
+    out.len()
+}
+
 fn decode_all<T: Number>(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         let (n, len) = bovin::decode::<T>(bytes).unwrap();
@@ -102,7 +115,7 @@ fn decode_all<T: Number>(mut bytes: &[u8]) {
 /// generic, so we write one function per type. No `usize`: it's a `u32` or
 /// a `u64`, which are already there.
 macro_rules! stream_benches {
-    ($($ty:ty => $encode:ident, $decode:ident;)*) => {$(
+    ($($ty:ty => $encode:ident, $extend:ident, $decode:ident;)*) => {$(
         #[library_benchmark]
         #[bench::micro(args = ("micro"), setup = to_encode::<$ty>)]
         #[bench::tiny(args = ("tiny"), setup = to_encode::<$ty>)]
@@ -111,6 +124,16 @@ macro_rules! stream_benches {
         #[bench::uniform(args = ("uniform"), setup = to_encode::<$ty>)]
         fn $encode((numbers, mut out): (Vec<$ty>, Vec<u8>)) -> usize {
             black_box(encode_all(black_box(&numbers), black_box(&mut out)))
+        }
+
+        #[library_benchmark]
+        #[bench::micro(args = ("micro"), setup = to_extend::<$ty>)]
+        #[bench::tiny(args = ("tiny"), setup = to_extend::<$ty>)]
+        #[bench::small(args = ("small"), setup = to_extend::<$ty>)]
+        #[bench::mixed(args = ("mixed"), setup = to_extend::<$ty>)]
+        #[bench::uniform(args = ("uniform"), setup = to_extend::<$ty>)]
+        fn $extend((numbers, mut out): (Vec<$ty>, Vec<u8>)) -> usize {
+            black_box(extend_all(black_box(&numbers), black_box(&mut out)))
         }
 
         #[library_benchmark]
@@ -126,11 +149,11 @@ macro_rules! stream_benches {
 }
 
 stream_benches! {
-    u8 => encode_u8, decode_u8;
-    u16 => encode_u16, decode_u16;
-    u32 => encode_u32, decode_u32;
-    u64 => encode_u64, decode_u64;
-    u128 => encode_u128, decode_u128;
+    u8 => encode_u8, extend_u8, decode_u8;
+    u16 => encode_u16, extend_u16, decode_u16;
+    u32 => encode_u32, extend_u32, decode_u32;
+    u64 => encode_u64, extend_u64, decode_u64;
+    u128 => encode_u128, extend_u128, decode_u128;
 }
 
 library_benchmark_group!(
@@ -141,6 +164,11 @@ library_benchmark_group!(
         encode_u32,
         encode_u64,
         encode_u128,
+        extend_u8,
+        extend_u16,
+        extend_u32,
+        extend_u64,
+        extend_u128,
         decode_u8,
         decode_u16,
         decode_u32,

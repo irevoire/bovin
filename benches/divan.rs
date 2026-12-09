@@ -141,6 +141,21 @@ mod stream {
     }
 
     #[divan::bench(types = [u8, u16, u32, u64, u128, usize], args = DISTS)]
+    fn encode_extend<T: Number>(bencher: Bencher, dist: &str) {
+        let numbers = numbers::<T>(dist);
+        // Enough room for the whole batch: it never reallocates
+        let mut out = Vec::with_capacity(BATCH * bovin::MAX_LEN);
+        bencher.counter(ItemsCount::new(BATCH)).bench_local(|| {
+            out.clear();
+            for &n in black_box(&numbers) {
+                bovin::encode_extend_vec(n, &mut out);
+            }
+            black_box(&out);
+            out.len()
+        });
+    }
+
+    #[divan::bench(types = [u8, u16, u32, u64, u128, usize], args = DISTS)]
     fn decode<T: Number>(bencher: Bencher, dist: &str) {
         let bytes: Vec<u8> = numbers::<T>(dist)
             .into_iter()
