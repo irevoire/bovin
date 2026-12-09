@@ -186,11 +186,7 @@ fn row_of(n: u128) -> usize {
 #[inline]
 pub fn encoded_len<T: Unsigned>(n: T) -> usize {
     let n = n.to_u128();
-    if n < OFFSETS[1] {
-        1
-    } else {
-        LENS[row_of(n)]
-    }
+    if n < OFFSETS[1] { 1 } else { LENS[row_of(n)] }
 }
 
 /// Allocate a new `Vec` containing `n` encoded with bovin.
@@ -542,8 +538,8 @@ mod test {
     use arbtest::arbitrary::{Arbitrary, Unstructured};
 
     use super::{
-        decode, encode_into, BufferTooSmall, DecodeError, Unsigned, BITS, LAST_VALUE_BEFORE_TAG,
-        LENS, MAX_LEN, OFFSETS, ROWS, TAGS,
+        BITS, BufferTooSmall, DecodeError, LAST_VALUE_BEFORE_TAG, LENS, MAX_LEN, OFFSETS, ROWS,
+        TAGS, Unsigned, decode, encode_into,
     };
 
     fn encoded<T: Unsigned>(n: T) -> Vec<u8> {
