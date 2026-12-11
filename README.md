@@ -85,8 +85,8 @@ another format, here are the ones I like and recommend:
 Once again, big shoutout to [`bijou`](https://docs.rs/bijou) as I used their
 code to create the following charts:
 
-![Encoding performances](assets/encode_bar.svg)
-![Decoding performances](assets/decode_bar.svg)
+![Encoding performances](https://raw.githubusercontent.com/irevoire/bovin/main/assets/encode_bar.svg)
+![Decoding performances](https://raw.githubusercontent.com/irevoire/bovin/main/assets/decode_bar.svg)
 
 # The format
 
