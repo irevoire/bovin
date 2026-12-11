@@ -80,6 +80,14 @@ another format, here are the ones I like and recommend:
 - [`pcodec`](https://docs.rs/pco/latest/pco/) is the best solution if you
   must maintain the order of the numbers you're storing.
 
+# Performances
+
+Once again, big shoutout to [`bijou`](https://docs.rs/bijou) as I used their
+code to create the following charts:
+
+![Encoding performances](assets/encode_bar.svg)
+![Decoding performances](assets/decode_bar.svg)
+
 # The format
 
 The first byte says how many more bytes we need to encode the number.
